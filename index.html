@@ -19,14 +19,44 @@
   if (!CFG || !window.firebase) { console.error('SafeTrain: Firebase not loaded'); return; }
   if (!firebase.apps || !firebase.apps.length) firebase.initializeApp(CFG);
   var auth = firebase.auth(), fs = firebase.firestore();
+  /* keep a copy on the device: saves made offline wait here and go up when the connection is back, even after a reload */
+  try { fs.enablePersistence({ synchronizeTabs: true }).catch(function (e) { console.warn('offline copy off:', e && e.code); }); } catch (e) {}
   var TID = null; /* current team id */
 
   /* ---- data adapter ---- */
+  /* Records are stored as JSON text (_j). Big records (a long training history) are gzip-compressed (_z), which
+     keeps years of history under Firebase's 1 MB-per-record limit. A record that would still be too big is refused
+     with a clear message instead of being cut short. */
+  var BIG = 200000, LIMIT = 1000000 - 4096;
   function enc(d) { return { _j: JSON.stringify(d === undefined ? null : d), _u: Date.now() }; }
+  function b64(u8) { var s = '', i, n = 0x8000; for (i = 0; i < u8.length; i += n) s += String.fromCharCode.apply(null, u8.subarray(i, i + n)); return btoa(s); }
+  function unb64(t) { var s = atob(t), u = new Uint8Array(s.length); for (var i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u; }
+  function gz(text, mode) {
+    var cs = mode === 'z' ? new CompressionStream('gzip') : new DecompressionStream('gzip');
+    var body = mode === 'z' ? new Blob([text]).stream() : new Blob([text]).stream();
+    return new Response(body.pipeThrough(cs))[mode === 'z' ? 'arrayBuffer' : 'text']();
+  }
+  function encA(d) {
+    var j = JSON.stringify(d === undefined ? null : d);
+    if (j.length < BIG || typeof CompressionStream === 'undefined') {
+      if (j.length > LIMIT) return Promise.reject({ code: 'too-big', message: 'This record is too big to save' });
+      return Promise.resolve({ _j: j, _u: Date.now() });
+    }
+    return gz(j, 'z').then(function (buf) { var t = b64(new Uint8Array(buf)); if (t.length > LIMIT) throw { code: 'too-big', message: 'This record is too big to save' }; return { _z: t, _n: j.length, _u: Date.now() }; });
+  }
+  function decA(raw) {
+    if (!raw) return Promise.resolve(null);
+    if (typeof raw._j === 'string') { try { return Promise.resolve(JSON.parse(raw._j)); } catch (e) { return Promise.resolve(null); } }
+    if (typeof raw._z === 'string') return gz(unb64(raw._z), 'u').then(function (t) { return JSON.parse(t); }).catch(function () { return null; });
+    return Promise.resolve(raw);
+  }
   function dec(raw) { if (!raw) return null; if (typeof raw._j === 'string') { try { return JSON.parse(raw._j); } catch (e) { return null; } } return raw; }
   function errOf(e) { return { code: (e && e.code) || 'error', message: (e && e.message) || String(e) }; }
   function mapPath(p) { var root = String(p).split('/')[0]; return TEAM_ROOTS[root] && TID ? 'teams/' + TID + '/' + p : p; }
-  function wrapDoc(s) { var v = s.exists ? dec(s.data()) : null; return { exists: !!s.exists && v !== null, id: s.id, data: function () { return v === null ? undefined : JSON.parse(JSON.stringify(v)); } }; }
+  function wrapV(s, v) { return { exists: !!s.exists && v !== null, id: s.id, data: function () { return v === null ? undefined : JSON.parse(JSON.stringify(v)); } }; }
+  function wrapDoc(s) { return (s.exists ? decA(s.data()) : Promise.resolve(null)).then(function (v) { return wrapV(s, v); }); }
+  /* run callbacks in order even though decoding is async */
+  function ordered(cb) { var chain = Promise.resolve(); return function (p) { chain = chain.then(function () { return p; }).then(cb, function () {}); }; }
   var lastCodes = {};
   /* keep the code lookup in step with the team's join codes (config/settings.joinHash) */
   var lastName = null;
@@ -47,15 +77,17 @@
     return {
       id: ref.id,
       get: function () { return ref.get().then(wrapDoc, function (e) { throw errOf(e); }); },
-      set: function (d) { return ref.set(enc(d)).then(function () { if (isSettings) syncCodes(d); }, function (e) { throw errOf(e); }); },
+      set: function (d) { return encA(d).then(function (x) { return ref.set(x); }).then(function () { if (isSettings) syncCodes(d); }, function (e) { throw errOf(e); }); },
       update: function (part) {
         var merged = null;
         return fs.runTransaction(function (tx) {
           return tx.get(ref).then(function (s) {
             if (!s.exists) throw { code: 'not-found', message: 'no document to update' };
-            var cur = dec(s.data()) || {};
-            Object.keys(part || {}).forEach(function (k) { cur[k] = part[k]; });
-            merged = cur; tx.set(ref, enc(cur));
+            return decA(s.data()).then(function (cur) {
+              cur = cur || {};
+              Object.keys(part || {}).forEach(function (k) { cur[k] = part[k]; });
+              merged = cur; return encA(cur);
+            }).then(function (x) { tx.set(ref, x); });
           });
         }).then(function () { if (isSettings) syncCodes(merged); }, function (e) { throw errOf(e); });
       },
@@ -66,16 +98,19 @@
           if (isAthlete) return fs.doc('teams/' + TID + '/members/' + ref.id).delete().catch(function () {});
         }, function (e) { throw errOf(e); });
       },
-      onSnapshot: function (cb, errCb) { return ref.onSnapshot(function (s) { if (isSettings && s.exists) { var v = dec(s.data()); var jh = (v && v.joinHash) || {}; lastCodes = { team: jh.team || null, pt: jh.pt || null }; } cb(wrapDoc(s)); }, function (e) { if (errCb) errCb(errOf(e)); }); }
+      onSnapshot: function (cb, errCb) {
+        var push = ordered(function (w) { if (isSettings && w.exists) { var v = w.data() || {}; var jh = v.joinHash || {}; lastCodes = { team: jh.team || null, pt: jh.pt || null }; } cb(w); });
+        return ref.onSnapshot(function (s) { push(wrapDoc(s)); }, function (e) { if (errCb) errCb(errOf(e)); });
+      }
     };
   }
   function collApi(path) {
     var ref = fs.collection(mapPath(path));
-    function wrapQ(q) { return { docs: q.docs.map(wrapDoc), size: q.size, empty: q.empty }; }
+    function wrapQ(q) { return Promise.all(q.docs.map(wrapDoc)).then(function (docs) { return { docs: docs, size: q.size, empty: q.empty }; }); }
     return {
       doc: function (id) { return docApi(path + '/' + id); },
       get: function () { return ref.get().then(wrapQ, function (e) { throw errOf(e); }); },
-      onSnapshot: function (cb, errCb) { return ref.onSnapshot(function (q) { cb(wrapQ(q)); }, function (e) { if (errCb) errCb(errOf(e)); }); }
+      onSnapshot: function (cb, errCb) { var push = ordered(cb); return ref.onSnapshot(function (q) { push(wrapQ(q)); }, function (e) { if (errCb) errCb(errOf(e)); }); }
     };
   }
   var db = { doc: docApi, collection: collApi };
@@ -99,6 +134,7 @@
     if (/too-many-requests/.test(c)) return 'Too many tries. Wait a few minutes, then try again.';
     if (/network|unavailable/.test(c)) return 'No connection. Check your internet and try again.';
     if (/permission/.test(c)) return 'That isn\'t allowed for this account.';
+    if (/too-big/.test(c)) return 'This record is too big to save. Download your data from Settings, then tell Noah.';
     return 'Something went wrong (' + c + '). Try again.';
   }
   function card(titleText, subText) {
@@ -157,7 +193,21 @@
       return fs.doc('teams/' + SOLO).set({ name: 'On my own', owner: U.uid, ownerEmail: ADMIN_EMAIL, created: Date.now(), solo: true });
     }).catch(function (e) { console.warn('solo space', e && e.code); });
   }
+  /* one-time move: records saved before teams existed (top-level athletes/{uid}) come into the first space the person opens */
+  function migrateLegacy(tid) {
+    var oldRef = fs.doc('athletes/' + U.uid), newRef = fs.doc('teams/' + tid + '/athletes/' + U.uid);
+    return oldRef.get().then(function (o) {
+      if (!o.exists) return;
+      return newRef.get().then(function (n) {
+        if (n.exists) return;
+        return newRef.set(o.data()).then(function () { return newRef.get(); }).then(function (chk) { if (chk.exists) return oldRef.delete(); });
+      });
+    }).catch(function (e) { console.warn('legacy move skipped', e && e.code); });
+  }
   function enterTeam(tid, name) {
+    return migrateLegacy(tid).then(function () { return enterTeam2(tid, name); });
+  }
+  function enterTeam2(tid, name) {
     TID = tid; ACC.teams = ACC.teams || {}; ACC.teams[tid] = name || ACC.teams[tid] || 'Team'; ACC.current = tid;
     return saveAcc().catch(function () {}).then(function () { return teamDoc(tid).catch(function () { return null; }); }).then(function (t) {
       var owner = ADMIN || !!(t && t.owner === U.uid);
@@ -235,7 +285,10 @@
     /* admin */
     if (ADMIN) {
       var ad = h('details', 'stw-more'); ad.id = 'stw-admin-teams'; ad.appendChild(h('summary', null, 'Admin: all teams'));
-      var al = h('div', 'stw-list'); al.appendChild(h('p', 'stw-fine', 'Loading…')); ad.appendChild(al); c.appendChild(ad);
+      var al = h('div', 'stw-list'); al.appendChild(h('p', 'stw-fine', 'Loading…')); ad.appendChild(al);
+      var bst = h('p', 'stw-fine'); bst.id = 'stw-backup-msg';
+      ad.appendChild(btn('Back up everything (download)', 'stw-link', 'stw-backup', function () { bst.textContent = 'Starting…'; backupAll(function (t) { bst.textContent = t; }).catch(function (e) { bst.textContent = niceErr(e); }); }));
+      ad.appendChild(bst); c.appendChild(ad);
       ad.addEventListener('toggle', function () {
         if (!ad.open || ad._loaded) return; ad._loaded = true;
         fs.collection('teams').get().then(function (q) {
@@ -290,9 +343,45 @@
     '.stw-list{display:flex;flex-direction:column;gap:6px}.stw-item{font:inherit;text-align:left;padding:12px 14px;border-radius:10px;border:1px solid var(--line);background:var(--surface-2);color:var(--ink);cursor:pointer;font-weight:600}' +
     '.stw-more{border-top:1px solid var(--line);padding-top:10px}.stw-more summary{cursor:pointer;font-weight:600;color:var(--accent);padding:4px 0}' +
     '.stw-seg{display:flex;gap:8px;flex-wrap:wrap}.stw-chip{font:inherit;padding:8px 14px;border-radius:99px;border:1px solid var(--line);background:var(--surface-2);color:var(--ink);cursor:pointer}.stw-chip.on{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:700}' +
-    '.stw-verifybox{border:1px solid var(--accent);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:8px}.stw-admin{background:var(--accent);color:var(--accent-ink);font-weight:700;font-size:12px;padding:2px 10px;border-radius:99px}.stw-teamname{font-weight:700;color:var(--ink)}' +
+    '.stw-net{position:fixed;left:50%;transform:translateX(-50%);top:calc(8px + env(safe-area-inset-top,0px));z-index:120;max-width:92vw;background:var(--watch-bg);color:var(--watch);border:1px solid var(--watch);border-radius:12px;padding:8px 14px;font-size:13px;font-weight:600;box-shadow:0 2px 10px rgba(0,0,0,.2)}.stw-net.ok{background:var(--ok-bg);color:var(--ok);border-color:var(--ok)}.stw-verifybox{border:1px solid var(--accent);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:8px}.stw-admin{background:var(--accent);color:var(--accent-ink);font-weight:700;font-size:12px;padding:2px 10px;border-radius:99px}.stw-teamname{font-weight:700;color:var(--ink)}' +
     '.stw-bar{display:flex;gap:12px;justify-content:center;align-items:center;flex-wrap:wrap;color:var(--muted);font-size:13px;padding:16px 16px calc(16px + env(safe-area-inset-bottom,0px))}';
   document.head.appendChild(css);
+
+  /* online / offline notice */
+  function netNote() {
+    var n = document.getElementById('stw-net');
+    if (navigator.onLine) { if (n) { n.textContent = 'Back online. Your changes are syncing.'; n.className = 'stw-net ok'; setTimeout(function () { if (n && navigator.onLine) n.remove(); }, 3000); } return; }
+    if (!n) { n = h('div', 'stw-net'); n.id = 'stw-net'; n.setAttribute('role', 'status'); document.body.appendChild(n); }
+    n.className = 'stw-net'; n.textContent = 'You\'re offline. Keep going: changes are saved on this device and sync when you\'re back online.';
+  }
+  window.addEventListener('online', netNote); window.addEventListener('offline', netNote);
+  function download(name, obj) {
+    var blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' }), a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+  }
+  /* admin: a full copy of every team and the shared lists (not people's private data, which only they can read) */
+  var TEAM_SUBS = ['members', 'athletes', 'threads', 'staffmsgs', 'staff', 'teamgoals', 'config', 'staffreq', 'approved', 'betainv'];
+  function readColl(path) { return fs.collection(path).get().then(function (q) { return Promise.all(q.docs.map(function (d) { var raw = d.data(); return (raw && (raw._j || raw._z) ? decA(raw) : Promise.resolve(raw)).then(function (v) { return [d.id, v]; }); })); }).then(function (rows) { var o = {}; rows.forEach(function (r) { o[r[0]] = r[1]; }); return o; }, function (e) { return { _error: (e && e.code) || 'error' }; }); }
+  function backupAll(status) {
+    var out = { app: 'SafeTrain Athletics', made: new Date().toISOString(), by: U.email, teams: {}, shared: {} };
+    return fs.collection('teams').get().then(function (q) {
+      var i = 0;
+      return q.docs.reduce(function (p, d) {
+        return p.then(function () {
+          status('Copying team ' + (++i) + ' of ' + q.docs.length + '…');
+          var t = { info: d.data() };
+          return TEAM_SUBS.reduce(function (p2, sub) { return p2.then(function () { return readColl('teams/' + d.id + '/' + sub).then(function (o) { t[sub] = o; }); }); }, Promise.resolve()).then(function () { out.teams[d.id] = t; });
+        });
+      }, Promise.resolve());
+    }).then(function () {
+      return ['board', 'prboard', 'exsubmit', 'exresearch', 'accounts'].reduce(function (p, c) { return p.then(function () { return readColl(c).then(function (o) { out.shared[c] = o; }); }); }, Promise.resolve());
+    }).then(function () {
+      var n = 0; Object.keys(out.teams).forEach(function (k) { n += Object.keys(out.teams[k].athletes || {}).length; });
+      download('safetrain-backup-' + new Date().toISOString().slice(0, 10) + '.json', out);
+      status('Backup downloaded: ' + Object.keys(out.teams).length + ' teams, ' + n + ' athlete records. Keep it somewhere safe, like Google Drive.');
+    });
+  }
 
   var resolveConn = null, connP = new Promise(function (r) { resolveConn = r; }), started = false;
   function whenBody(fn) { if (document.body) fn(); else document.addEventListener('DOMContentLoaded', fn); }
@@ -313,7 +402,8 @@
     });
   }
 
-  window.STWeb = { url: location.origin + location.pathname, connect: function () { return connP; }, auth: auth, team: null, joined: false };
+  window.STWeb = { url: location.origin + location.pathname, connect: function () { return connP; }, auth: auth, team: null, joined: false, download: download };
+  whenBody(function () { if (!navigator.onLine) netNote(); });
 })();
 </script></head><body><title>SafeTrain Athletics</title>
 <meta name="claude:viewport-fit-sides" content="cover">
@@ -3776,19 +3866,117 @@ window.Complaint = (function () {
     front: [['sidedelt', 'ellipse', { cx: 34, cy: 62, rx: 8, ry: 12 }], ['chest', 'path', { d: 'M52 56 Q66 50 79 57 L79 88 Q65 95 51 82 Q48 68 52 56 Z' }], ['frontdelt', 'ellipse', { cx: 45, cy: 62, rx: 7, ry: 11 }], ['biceps', 'ellipse', { cx: 29, cy: 92, rx: 8, ry: 19 }], ['forearms', 'ellipse', { cx: 24, cy: 134, rx: 7, ry: 21 }], ['abs', 'rect', { x: 56, y: 96, width: 10, height: 52, rx: 5 }], ['abs', 'rect', { x: 68, y: 92, width: 24, height: 60, rx: 7, c: 1 }], ['hips', 'ellipse', { cx: 69, cy: 176, rx: 9, ry: 14 }], ['quads', 'ellipse', { cx: 58, cy: 214, rx: 15, ry: 41 }], ['calves', 'ellipse', { cx: 57, cy: 288, rx: 9, ry: 29 }]],
     back: [['upback', 'path', { d: 'M80 42 L64 48 L52 64 L66 82 L80 92 L94 82 L108 64 L96 48 Z', c: 1 }], ['reardelt', 'ellipse', { cx: 40, cy: 62, rx: 9, ry: 12 }], ['lats', 'path', { d: 'M53 72 L74 92 L72 128 L58 124 Q50 100 53 72 Z' }], ['triceps', 'ellipse', { cx: 29, cy: 92, rx: 8, ry: 19 }], ['forearms', 'ellipse', { cx: 24, cy: 134, rx: 7, ry: 21 }], ['lowback', 'rect', { x: 68, y: 118, width: 24, height: 36, rx: 9, c: 1 }], ['glutes', 'ellipse', { cx: 67, cy: 172, rx: 13, ry: 15 }], ['hams', 'ellipse', { cx: 59, cy: 218, rx: 14, ry: 38 }], ['calves', 'ellipse', { cx: 57, cy: 288, rx: 9, ry: 29 }]]
   };
+  /* ---- anatomical muscle map (V127) ----
+     Drawn on a 200 x 440 grid, figure's right side; the left side is a mirror image (x -> 200 - x).
+     Each entry: [app muscle key or '' for not tracked, outline path, optional fibre lines, 'c' if it sits on the midline and is not mirrored].
+     Muscle groups follow the app's 16 keys: e.g. the three deltoid heads are frontdelt / sidedelt / reardelt, rectus abdominis and the obliques are abs. */
+  var AN_BODY = {
+    front: 'M100 10 C88 10 80 20 80 34 C80 46 86 56 92 60 L91 68 C84 74 72 78 60 82 C50 85 44 92 42 104 C40 118 40 132 41 146 C40 160 38 172 36 184 C33 200 30 216 28 232 C26 244 24 254 22 262 C20 270 22 278 28 278 C33 278 34 270 35 262 C37 250 40 238 44 226 C48 212 51 196 53 182 C55 170 57 158 60 146 C62 160 64 176 66 190 C68 206 70 220 68 234 C64 256 62 284 64 312 C65 330 68 344 70 360 C72 380 74 398 76 412 C74 420 70 426 72 430 C78 433 88 432 92 428 C92 418 90 406 90 394 C90 376 92 356 92 338 C94 316 96 290 98 266 L100 256 Z',
+    back: 'M100 10 C88 10 80 20 80 34 C80 46 86 56 92 60 L91 68 C84 74 72 78 60 82 C50 85 44 92 42 104 C40 118 40 132 41 146 C40 160 38 172 36 184 C33 200 30 216 28 232 C26 244 24 254 22 262 C20 270 22 278 28 278 C33 278 34 270 35 262 C37 250 40 238 44 226 C48 212 51 196 53 182 C55 170 57 158 60 146 C62 160 64 176 66 190 C68 206 70 220 68 234 C64 256 62 284 64 312 C65 330 68 344 70 360 C72 380 74 398 76 412 C74 420 70 426 72 430 C78 433 88 432 92 428 C92 418 90 406 90 394 C90 376 92 356 92 338 C94 316 96 290 98 266 L100 256 Z'
+  };
+  var AN_SH = {
+    front: [
+      /* neck: sternocleidomastoid */
+      ['', 'M86 44 C88 54 92 66 96 78 L99 79 C97 66 93 54 89 43 Z', ['M88 47 L97 77']],
+      /* upper trapezius seen from the front */
+      ['upback', 'M91 66 C84 72 74 77 63 81 C70 82 80 81 88 79 C92 77 93 72 91 66 Z', ['M89 69 L68 80', 'M90 73 L76 80']],
+      /* deltoid: anterior and lateral heads */
+      ['frontdelt', 'M88 80 C78 81 70 83 64 85 C60 92 58 102 58 112 C58 118 59 124 61 128 C64 118 68 108 72 100 C76 92 82 86 88 80 Z', ['M84 82 L63 116', 'M78 83 L60 110', 'M71 85 L59 102']],
+      ['sidedelt', 'M64 82 C54 83 46 89 44 99 C42 110 44 122 49 132 C52 128 55 126 60 128 C58 118 58 104 61 94 C62 89 63 85 64 82 Z', ['M60 85 L48 126', 'M54 86 L45 116', 'M62 92 L54 128']],
+      /* pectoralis major: clavicular and sternal heads */
+      ['chest', 'M98 80 C92 81 84 82 78 85 C72 90 68 96 66 104 C70 104 78 102 86 101 C92 100 96 100 98 100 Z', ['M96 82 L68 102', 'M90 82 L70 96', 'M97 92 L76 102']],
+      ['chest', 'M98 102 C92 102 84 103 76 105 C70 106 66 108 64 112 C64 118 66 124 70 128 C78 134 88 136 98 134 Z', ['M97 106 L66 114', 'M97 114 L68 120', 'M97 122 L72 127', 'M96 130 L80 131']],
+      /* serratus anterior (not tracked) */
+      ['', 'M66 130 C64 136 64 142 65 148 L71 146 L68 141 L72 139 L69 134 L72 132 Z', ['M66 136 L71 133', 'M65 142 L71 140']],
+      /* rectus abdominis: three tendinous rows and the lower belly */
+      ['abs', 'M99 138 L88 138 C86 144 86 150 87 154 L99 154 Z', ['M93 139 L93 153']],
+      ['abs', 'M99 157 L87 157 C86 162 86 168 87 172 L99 172 Z', ['M93 158 L93 171']],
+      ['abs', 'M99 175 L87 175 C86 180 86 186 87 190 L99 190 Z', ['M93 176 L93 189']],
+      ['abs', 'M99 193 L87 193 C86 204 88 216 92 226 C95 230 98 232 99 232 Z', ['M93 195 L94 226']],
+      /* external oblique */
+      ['abs', 'M85 136 C78 138 72 142 70 148 C70 166 72 186 74 202 C78 212 84 220 90 226 C86 214 84 200 84 186 C84 170 84 152 85 136 Z', ['M83 142 L72 158', 'M83 156 L72 174', 'M83 170 L74 190', 'M84 186 L78 206']],
+      /* biceps brachii and brachialis */
+      ['biceps', 'M57 130 C52 138 50 150 51 162 C52 170 54 176 57 178 C60 170 62 158 62 146 C62 138 60 132 57 130 Z', ['M56 134 L56 174', 'M59 138 L59 170']],
+      ['biceps', 'M50 140 C46 150 45 162 47 172 L53 178 C51 166 50 152 50 140 Z', ['M49 148 L50 172']],
+      /* forearm: brachioradialis and flexors */
+      ['forearms', 'M48 176 C42 186 38 198 36 212 C35 220 35 226 36 230 C40 218 45 204 50 192 C52 186 52 180 48 176 Z', ['M47 180 L37 224']],
+      ['forearms', 'M53 180 C51 192 47 206 43 220 C41 228 39 236 37 244 C41 238 45 230 48 220 C51 208 53 196 55 184 Z', ['M52 186 L41 236', 'M54 192 L45 230']],
+      /* tensor fasciae latae and iliopsoas / pectineus (hip flexors) */
+      ['hips', 'M72 222 C68 230 66 240 66 252 C70 248 74 242 78 236 C78 230 76 226 72 222 Z', ['M71 226 L68 248']],
+      ['hips', 'M84 230 C88 236 93 242 98 246 L98 256 C94 252 90 248 86 244 C84 240 83 234 84 230 Z', ['M86 234 L96 250']],
+      /* sartorius and adductors (inner thigh) */
+      ['hips', 'M80 238 C86 252 92 268 95 286 C96 298 95 308 92 316 C90 298 87 280 83 264 C81 254 80 246 80 238 Z', ['M82 244 L93 306']],
+      ['hips', 'M98 258 C95 268 94 282 95 298 C97 290 98 280 99 270 Z', ['M97 262 L97 292']],
+      /* quadriceps: vastus lateralis, rectus femoris, vastus medialis */
+      ['quads', 'M70 252 C65 270 63 290 64 310 C65 322 68 330 73 336 C75 328 75 316 74 302 C73 284 73 266 70 252 Z', ['M68 260 L67 320', 'M72 270 L71 330']],
+      ['quads', 'M79 248 C75 266 74 288 75 308 C76 320 78 328 81 332 C84 324 86 312 86 298 C86 278 84 262 79 248 Z', ['M79 254 L78 322', 'M82 264 L82 324', 'M77 268 L77 304']],
+      ['quads', 'M90 296 C94 306 96 318 93 330 C90 336 85 338 82 336 C86 328 88 318 88 308 C88 302 89 298 90 296 Z', ['M90 302 L85 332']],
+      /* knee (patella, not tracked) */
+      ['', 'M76 338 C74 344 76 350 80 351 C84 350 86 344 84 338 C82 335 78 335 76 338 Z'],
+      /* lower leg: tibialis anterior (not tracked), gastrocnemius medial head and soleus seen from the front */
+      ['', 'M74 356 C71 370 71 386 73 400 C74 406 76 410 78 412 C79 398 80 382 80 368 C80 362 78 358 74 356 Z', ['M75 360 L77 406']],
+      ['calves', 'M84 354 C89 362 92 374 92 388 C91 396 89 402 86 406 C84 392 82 376 82 364 C82 359 83 356 84 354 Z', ['M86 360 L87 400']],
+      ['calves', 'M71 364 C69 376 69 390 71 402 L73 400 C72 388 72 376 71 364 Z']
+    ],
+    back: [
+      /* trapezius: upper, middle and lower fibres */
+      ['upback', 'M100 58 C96 64 90 70 82 74 C74 78 66 80 60 82 C68 88 78 96 86 104 C90 118 94 134 97 150 C98 156 99 162 100 166 Z', ['M98 64 L64 82', 'M99 80 L72 88', 'M99 96 L84 100', 'M99 116 L90 108', 'M99 140 L94 124']],
+      /* deltoid: posterior and lateral heads */
+      ['reardelt', 'M76 86 C68 86 62 88 58 92 C56 102 56 114 58 124 C62 116 68 106 74 98 C78 94 80 90 76 86 Z', ['M72 88 L59 118', 'M66 89 L57 108']],
+      ['sidedelt', 'M60 83 C52 84 46 90 44 100 C42 110 44 122 49 132 C52 128 55 126 58 126 C56 116 56 102 58 92 C59 88 60 86 60 83 Z', ['M57 86 L48 126', 'M52 88 L45 114']],
+      /* infraspinatus and teres major */
+      ['upback', 'M84 106 C78 104 70 104 64 108 C62 114 63 120 66 124 C72 124 80 120 86 114 Z', ['M82 108 L66 120', 'M84 112 L70 122']],
+      ['upback', 'M66 126 C64 130 64 134 66 138 C72 138 78 134 82 128 Z', ['M66 130 L80 130']],
+      /* latissimus dorsi */
+      ['lats', 'M68 140 C66 154 66 170 70 184 C74 196 82 206 92 212 C96 214 99 214 100 214 L100 172 C96 166 92 156 88 146 C86 136 84 128 82 126 C78 134 72 138 68 140 Z', ['M70 146 L96 208', 'M72 160 L94 200', 'M80 140 L98 186', 'M70 176 L86 204']],
+      /* erector spinae */
+      ['lowback', 'M99 168 L92 166 C90 182 89 200 89 214 C89 222 92 230 99 234 Z', ['M95 170 L95 230', 'M92 178 L92 220']],
+      /* triceps: long and lateral heads */
+      ['triceps', 'M58 128 C54 138 52 150 52 162 C53 170 55 176 58 178 C61 168 62 156 62 144 C62 136 60 130 58 128 Z', ['M57 132 L57 174', 'M60 138 L60 168']],
+      ['triceps', 'M50 132 C46 142 45 154 46 166 C47 172 49 176 52 178 C51 166 51 152 52 140 C52 136 51 133 50 132 Z', ['M49 138 L49 172']],
+      /* forearm extensors */
+      ['forearms', 'M50 180 C44 190 40 202 37 216 C36 224 36 232 37 238 C42 226 47 212 52 198 C54 190 54 184 50 180 Z', ['M49 184 L38 230', 'M52 190 L42 226']],
+      ['forearms', 'M56 182 C55 194 52 208 48 222 C46 230 44 236 42 240 C47 232 52 220 55 208 C57 198 58 190 56 182 Z', ['M56 188 L45 234']],
+      /* gluteus medius and maximus */
+      ['glutes', 'M98 212 C88 210 76 214 70 224 C70 230 72 234 74 236 C80 228 90 224 99 224 Z', ['M96 214 L74 230', 'M88 213 L72 226']],
+      ['glutes', 'M99 226 C88 226 78 230 72 240 C68 250 69 262 74 270 C80 278 90 280 99 278 Z', ['M98 232 L72 256', 'M98 246 L74 268', 'M98 260 L82 276', 'M90 228 L70 244']],
+      /* hamstrings: biceps femoris, semitendinosus / semimembranosus */
+      ['hams', 'M74 280 C68 296 66 316 70 332 C73 340 77 345 82 348 C84 336 84 320 83 304 C82 294 79 286 74 280 Z', ['M73 288 L79 342', 'M78 288 L82 338', 'M70 306 L76 340']],
+      ['hams', 'M86 280 C85 298 86 316 88 332 C90 340 93 345 97 346 C98 332 98 314 96 298 C95 290 91 284 86 280 Z', ['M88 288 L93 342', 'M92 288 L96 338']],
+      /* adductor magnus (inner thigh, from behind) */
+      ['hips', 'M99 280 C97 290 97 302 98 314 C99 306 99 296 99 288 Z'],
+      /* gastrocnemius: lateral and medial heads, soleus below */
+      ['calves', 'M77 350 C72 360 71 374 74 386 C76 392 80 394 82 392 C84 382 84 368 82 356 C81 352 79 350 77 350 Z', ['M77 356 L80 388']],
+      ['calves', 'M86 350 C85 362 86 376 88 388 C90 394 94 394 95 388 C96 376 94 362 90 352 C89 350 87 350 86 350 Z', ['M88 356 L92 388']],
+      ['calves', 'M76 392 C75 400 76 408 78 412 L90 412 C91 406 91 398 90 392 C86 396 80 396 76 392 Z', ['M80 396 L80 410', 'M86 396 L86 410']]
+    ]
+  };
+  var AN_N = 0;
   function hmFigure(view, cnt, mode, opt) {
-    var svg = svgEl('svg', { viewBox: '0 0 160 330', role: 'img', 'aria-label': (view === 'front' ? 'Front' : 'Back') + ' of the body shaded by sets. The list below has the same numbers.' }); svg.id = 'hm-' + view; svg.style.cssText = 'flex:1 1 110px;min-width:0;max-width:150px;height:auto';
-    function shape(tag, a, key, lv, mirror) {
-      var at = {}; Object.keys(a).forEach(function (k) { if (k !== 'c') at[k] = a[k]; }); var n = svgEl(tag, at);
-      n.style.fill = key && opt ? opt.color(key) : key && lv ? HM_COL[lv] : 'var(--surface-2)'; n.style.stroke = 'var(--muted)'; n.style.strokeWidth = '0.8';
-      if (mirror) n.setAttribute('transform', 'translate(160 0) scale(-1 1)');
+    var svg = svgEl('svg', { viewBox: '0 0 200 440', role: 'img', 'aria-label': (view === 'front' ? 'Front' : 'Back') + ' of the body: each muscle is shaded by sets. The list below has the same numbers.' }); svg.id = 'hm-' + view; svg.style.cssText = 'flex:1 1 130px;min-width:0;max-width:190px;height:auto';
+    var gid = 'hmsh' + (++AN_N), defs = svgEl('defs'), g = svgEl('radialGradient', { id: gid, cx: '40%', cy: '35%', r: '75%' });
+    [['0', '#fff', '.26'], ['.55', '#fff', '0'], ['1', '#000', '.3']].forEach(function (x) { g.appendChild(svgEl('stop', { offset: x[0], 'stop-color': x[1], 'stop-opacity': x[2] })); });
+    defs.appendChild(g); svg.appendChild(defs);
+    var MIR = 'translate(200 0) scale(-1 1)';
+    function path(d, st, mirror, key, lv) {
+      var n = svgEl('path', { d: d }); Object.keys(st).forEach(function (k) { n.style[k] = st[k]; });
+      if (mirror) n.setAttribute('transform', MIR);
       if (key) { n.setAttribute('data-m', key); n.setAttribute('data-lv', String(lv)); var t = svgEl('title'); t.textContent = opt ? opt.title(key) : MUSC_NAME[key] + ': ' + hmN(cnt[key] || 0) + ((cnt[key] || 0) === 1 ? ' set' : ' sets'); n.appendChild(t); }
-      svg.appendChild(n);
+      else n.style.pointerEvents = 'none';
+      svg.appendChild(n); return n;
     }
-    shape('circle', { cx: 80, cy: 20, r: 13 }); shape('rect', { x: 74, y: 32, width: 12, height: 12, rx: 3 });
-    shape('ellipse', { cx: 19, cy: 164, rx: 6, ry: 9 }, null, 0, false); shape('ellipse', { cx: 19, cy: 164, rx: 6, ry: 9 }, null, 0, true);
-    shape('ellipse', { cx: 57, cy: 322, rx: 11, ry: 5 }, null, 0, false); shape('ellipse', { cx: 57, cy: 322, rx: 11, ry: 5 }, null, 0, true);
-    HM_SH[view].forEach(function (sp) { var lv = hmLevel(cnt[sp[0]] || 0, mode); shape(sp[1], sp[3] === undefined ? sp[2] : sp[2], sp[0], lv, false); if (!sp[2].c) shape(sp[1], sp[2], sp[0], lv, true); });
+    /* body outline: stroked first, then filled again so the midline seam disappears */
+    [true, false].forEach(function (strk) { [false, true].forEach(function (m) { path(AN_BODY[view], strk ? { fill: 'var(--surface-2)', stroke: 'var(--muted)', strokeWidth: '2.4' } : { fill: 'var(--surface-2)', stroke: 'var(--surface-2)', strokeWidth: '0.9' }, m); }); });
+    AN_SH[view].forEach(function (sp) {
+      var key = sp[0], lv = key ? hmLevel(cnt[key] || 0, mode) : 0;
+      var fill = !key ? 'var(--surface-2)' : opt ? opt.color(key) : lv ? HM_COL[lv] : 'var(--line)';
+      if (key && opt && /surface-2/.test(fill)) fill = 'var(--line)';
+      [false, true].forEach(function (m) {
+        path(sp[1], { fill: fill, stroke: 'var(--bg)', strokeWidth: '0.6', strokeLinejoin: 'round' }, m, key, lv);
+        path(sp[1], { fill: 'url(#' + gid + ')' }, m);
+        (sp[2] || []).forEach(function (f) { path(f, { fill: 'none', stroke: 'rgba(0,0,0,.22)', strokeWidth: '0.45', strokeLinecap: 'round' }, m); });
+      });
+    });
     return svg;
   }
   /* Recovery: a rough estimate from logged sets, per muscle. About 24 h after a light dose (under 2 sets), 48 h after a normal one,
@@ -6022,7 +6210,52 @@ window.Complaint = (function () {
       if (doc.consent) { var cq = el('p', 'fine'); cq.id = 'consent-line'; cq.textContent = 'You agreed to the terms and to the use of your health information on ' + fmtDate(localDay(doc.consent.ts)) + ' (version ' + doc.consent.v + '). To withdraw that agreement, delete your record below.'; dp.appendChild(cq); }
       var del = el('button', 'danger small', S.confirm === 'self' ? 'Click again to delete my record' : 'Delete my record'); del.type = 'button'; del.style.marginTop = '10px';
       del.addEventListener('click', function () { if (S.confirm === 'self') { S.confirm = null; removeDoc(uid); render(); } else { S.confirm = 'self'; render(); } });
-      dp.appendChild(del); return dp;
+      dp.appendChild(del);
+      if (window.STWeb) dp.appendChild(dataMovePanel(doc, uid));
+      return dp;
+  }
+  /* web version: download a copy, and bring data over from the Claude version (merges; never removes anything) */
+  function mergeRecords(cur, inc) {
+    var out = JSON.parse(JSON.stringify(cur || {})), added = {}, SKIP = { friends: 1, consent: 1, consentAt: 1, parent: 1, label: 1, group: 1 };
+    function key(x) { return x && typeof x === 'object' ? (x.id ? 'id:' + x.id : x.ts ? 'ts:' + x.ts + ':' + (x.date || '') : JSON.stringify(x)) : JSON.stringify(x); }
+    Object.keys(inc || {}).forEach(function (k) {
+      if (SKIP[k]) { if (out[k] === undefined || out[k] === '' || out[k] === null) out[k] = inc[k]; return; }
+      var a = out[k], b = inc[k];
+      if (Array.isArray(b)) {
+        if (!Array.isArray(a)) a = [];
+        var seen = {}; a.forEach(function (x) { seen[key(x)] = 1; }); var n = 0;
+        b.forEach(function (x) { var kk = key(x); if (!seen[kk]) { seen[kk] = 1; a.push(x); n++; } });
+        if (n) added[k] = n; out[k] = a;
+      } else if (b && typeof b === 'object') {
+        if (!a || typeof a !== 'object' || Array.isArray(a)) { out[k] = b; added[k] = 1; return; }
+        Object.keys(b).forEach(function (kk) { if (a[kk] === undefined || a[kk] === '' || a[kk] === null) a[kk] = b[kk]; });
+      } else if (a === undefined || a === '' || a === null) out[k] = b;
+    });
+    ['sessions', 'tests', 'history'].forEach(function (k) { if (Array.isArray(out[k])) out[k].sort(function (x, y) { return String((x && (x.date || '')) + (x && x.ts || '')).localeCompare(String((y && (y.date || '')) + (y && y.ts || ''))); }); });
+    return { doc: out, added: added };
+  }
+  function dataMovePanel(doc, uid) {
+    var w = el('div'); w.id = 'data-move'; w.style.cssText = 'margin-top:14px;border-top:1px solid var(--line);padding-top:12px';
+    w.appendChild(el('h3', null, 'Keep a copy'));
+    var dl = el('button', 'small', 'Download my data'); dl.type = 'button'; dl.id = 'dm-download';
+    dl.addEventListener('click', function () { var c = JSON.parse(JSON.stringify(S.athletes[uid] || doc)); if (S.pf) c.friends = S.pf; window.STWeb.download('safetrain-my-data-' + localDay(Date.now()) + '.json', c); toast('Download started'); });
+    w.appendChild(dl);
+    var ds = el('details'); ds.id = 'dm-import'; ds.style.marginTop = '12px'; ds.appendChild(el('summary', null, 'Bring over my data from the Claude version'));
+    ds.appendChild(el('p', 'fine', 'In the Claude version open Settings, Privacy, Copy my data, and paste it here. Your workouts, tests, history and goals are added to this account. Nothing here is removed or replaced.'));
+    var ta = el('textarea'); ta.id = 'dm-text'; ta.rows = 5; ta.setAttribute('aria-label', 'Paste your copied data'); ta.style.cssText = 'width:100%;font-family:monospace;font-size:12px;box-sizing:border-box';
+    var go = el('button', 'small', 'Add this data'); go.type = 'button'; go.id = 'dm-go'; var msg = el('p', 'fine'); msg.id = 'dm-msg'; if (S.dmMsg) { msg.textContent = S.dmMsg; ds.open = true; }
+    go.addEventListener('click', function () {
+      var inc; try { inc = JSON.parse(ta.value); } catch (e) { msg.textContent = 'That doesn\'t look like copied SafeTrain data. Copy it again and paste all of it.'; return; }
+      if (!inc || typeof inc !== 'object' || Array.isArray(inc) || !(inc.sessions || inc.tests || inc.history || inc.profile)) { msg.textContent = 'That doesn\'t look like a SafeTrain record.'; return; }
+      var r = mergeRecords(S.athletes[uid] || doc, inc), parts = [];
+      var NM = { sessions: 'workouts', tests: 'tests', history: 'history entries', goals: 'goals', complaints: 'reports', prs: 'records' };
+      Object.keys(r.added).forEach(function (k) { if (NM[k]) parts.push(r.added[k] + ' ' + NM[k]); });
+      S.athletes[uid] = r.doc; saveDoc(uid); ta.value = '';
+      S.dmMsg = parts.length ? 'Added ' + parts.join(', ') + '.' : 'Nothing new to add: it was already here.'; msg.textContent = S.dmMsg;
+      render();
+    });
+    ds.appendChild(ta); ds.appendChild(go); ds.appendChild(msg); w.appendChild(ds);
+    return w;
   }
 
   /* ---- new layout (V102): the most used features sit on Home, everything else lives behind the three-bar menu. Home can be edited. ---- */
