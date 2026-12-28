@@ -1,40 +1,76 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="description" content="SafeTrain Athletics: training and injury prevention for athletes, coaches and athletic trainers."><meta name="theme-color" content="#2563EB"><title>SafeTrain Athletics</title><style>:root{color-scheme:light;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}body{margin:0;font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}img{max-width:100%}[hidden]{display:none!important}</style><script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script><script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script><script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script><script>window.ST_FIREBASE_CONFIG={"apiKey": "AIzaSyAJrICOo3DM1neoqjCOUYiYtQKzssnhe-4", "authDomain": "safetrain-athletics.firebaseapp.com", "projectId": "safetrain-athletics", "storageBucket": "safetrain-athletics.firebasestorage.app", "messagingSenderId": "847891533848", "appId": "1:847891533848:web:d276a3f565c4b3b426b36d"};</script><script>/* SafeTrain on the open web: Firebase sign-in + Firestore behind the same db contract the app uses inside Claude.
    The app calls window.STWeb.connect(); it gets { db, uid, canEdit, isOwner, canWrite } exactly like the Claude adapter.
-   Each document is stored as { _j: "<JSON>", _u: <ms> } so any app data shape (nested arrays, undefined) round-trips unchanged. */
+
+   Teams: every team is its own private space, like a separate copy of the artifact.
+     teams/{tid}                    { name, owner, ownerEmail, created }           (raw fields, read by the rules)
+     teams/{tid}/members/{uid}      { role, via, ts }                              (via = hash of the code used)
+     teams/{tid}/<app collections>  athletes, threads, staffmsgs, staff, teamgoals, config, staffreq, approved, betainv
+     teamcodes/{hash}               { tid, kind }   lookup from a join code to its team; get-only, never listable
+     accounts/{uid}                 { teams: {tid: name}, current }                 private to the person
+   Shared across teams (as designed): board, prboard (leaderboards), friendcards, data/users (private), exsubmit, exresearch.
+   'solo' is the space for people training on their own; the admin owns it.
+   App documents are stored as { _j: "<JSON>", _u: <ms> } so any data shape round-trips unchanged. */
 (function () {
   'use strict';
   var CFG = window.ST_FIREBASE_CONFIG;
-  var OWNER_EMAIL = 'safetrainathletics@gmail.com';
+  var ADMIN_EMAIL = 'safetrainathletics@gmail.com';
+  var TEAM_ROOTS = { athletes: 1, threads: 1, staffmsgs: 1, staff: 1, teamgoals: 1, config: 1, staffreq: 1, approved: 1, betainv: 1 };
+  var SOLO = 'solo';
   if (!CFG || !window.firebase) { console.error('SafeTrain: Firebase not loaded'); return; }
-  firebase.initializeApp(CFG);
+  if (!firebase.apps || !firebase.apps.length) firebase.initializeApp(CFG);
   var auth = firebase.auth(), fs = firebase.firestore();
+  var TID = null; /* current team id */
 
+  /* ---- data adapter ---- */
   function enc(d) { return { _j: JSON.stringify(d === undefined ? null : d), _u: Date.now() }; }
   function dec(raw) { if (!raw) return null; if (typeof raw._j === 'string') { try { return JSON.parse(raw._j); } catch (e) { return null; } } return raw; }
   function errOf(e) { return { code: (e && e.code) || 'error', message: (e && e.message) || String(e) }; }
+  function mapPath(p) { var root = String(p).split('/')[0]; return TEAM_ROOTS[root] && TID ? 'teams/' + TID + '/' + p : p; }
   function wrapDoc(s) { var v = s.exists ? dec(s.data()) : null; return { exists: !!s.exists && v !== null, id: s.id, data: function () { return v === null ? undefined : JSON.parse(JSON.stringify(v)); } }; }
+  var lastCodes = {};
+  /* keep the code lookup in step with the team's join codes (config/settings.joinHash) */
+  var lastName = null;
+  function syncCodes(d) {
+    if (d && typeof d.teamName === 'string' && d.teamName.trim() && d.teamName !== lastName && TID !== SOLO) {
+      lastName = d.teamName; fs.doc('teams/' + TID).update({ name: d.teamName.trim().slice(0, 40) }).then(function () { if (ACC.teams) { ACC.teams[TID] = d.teamName.trim(); saveAcc().catch(function () {}); } var t = document.getElementById('stw-team'); if (t) t.textContent = d.teamName.trim(); }, function () {});
+    }
+    var jh = (d && d.joinHash) || {};
+    ['team', 'pt'].forEach(function (k) {
+      var h = jh[k] || null, old = lastCodes[k] || null;
+      if (h === old) return; lastCodes[k] = h;
+      if (h) fs.doc('teamcodes/' + h).set({ tid: TID, kind: k, ts: Date.now() }).catch(function (e) { console.warn('code lookup not saved', e && e.code); });
+      if (old) fs.doc('teamcodes/' + old).delete().catch(function () {});
+    });
+  }
   function docApi(path) {
-    var ref = fs.doc(path);
+    var full = mapPath(path), ref = fs.doc(full), isSettings = TID && full === 'teams/' + TID + '/config/settings', isAthlete = TID && full.indexOf('teams/' + TID + '/athletes/') === 0;
     return {
       id: ref.id,
       get: function () { return ref.get().then(wrapDoc, function (e) { throw errOf(e); }); },
-      set: function (d) { return ref.set(enc(d)).catch(function (e) { throw errOf(e); }); },
+      set: function (d) { return ref.set(enc(d)).then(function () { if (isSettings) syncCodes(d); }, function (e) { throw errOf(e); }); },
       update: function (part) {
+        var merged = null;
         return fs.runTransaction(function (tx) {
           return tx.get(ref).then(function (s) {
             if (!s.exists) throw { code: 'not-found', message: 'no document to update' };
             var cur = dec(s.data()) || {};
             Object.keys(part || {}).forEach(function (k) { cur[k] = part[k]; });
-            tx.set(ref, enc(cur));
+            merged = cur; tx.set(ref, enc(cur));
           });
-        }).catch(function (e) { throw errOf(e); });
+        }).then(function () { if (isSettings) syncCodes(merged); }, function (e) { throw errOf(e); });
       },
-      delete: function () { return ref.delete().catch(function (e) { throw errOf(e); }); },
-      onSnapshot: function (cb, errCb) { return ref.onSnapshot(function (s) { cb(wrapDoc(s)); }, function (e) { if (errCb) errCb(errOf(e)); }); }
+      delete: function () {
+        var shared = !TEAM_ROOTS[String(path).split('/')[0]];
+        return ref.delete().catch(function (e) { if (shared && /permission/.test((e && e.code) || '')) return; throw e; }).then(function () {
+          /* removing an athlete from the roster also removes them from the team */
+          if (isAthlete) return fs.doc('teams/' + TID + '/members/' + ref.id).delete().catch(function () {});
+        }, function (e) { throw errOf(e); });
+      },
+      onSnapshot: function (cb, errCb) { return ref.onSnapshot(function (s) { if (isSettings && s.exists) { var v = dec(s.data()); var jh = (v && v.joinHash) || {}; lastCodes = { team: jh.team || null, pt: jh.pt || null }; } cb(wrapDoc(s)); }, function (e) { if (errCb) errCb(errOf(e)); }); }
     };
   }
   function collApi(path) {
-    var ref = fs.collection(path);
+    var ref = fs.collection(mapPath(path));
     function wrapQ(q) { return { docs: q.docs.map(wrapDoc), size: q.size, empty: q.empty }; }
     return {
       doc: function (id) { return docApi(path + '/' + id); },
@@ -44,7 +80,14 @@
   }
   var db = { doc: docApi, collection: collApi };
 
-  /* ---- sign-in screen ---- */
+  /* same slow hash the app uses for join codes, so the lookup id matches config/settings.joinHash */
+  function jcNorm(s) { return String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); }
+  function jcHash(code) {
+    var en = new TextEncoder(), sub = crypto.subtle;
+    return sub.importKey('raw', en.encode(jcNorm(code)), 'PBKDF2', false, ['deriveBits']).then(function (k) { return sub.deriveBits({ name: 'PBKDF2', salt: en.encode('ct-join-v1'), iterations: 120000, hash: 'SHA-256' }, k, 256); }).then(function (b) { return Array.prototype.map.call(new Uint8Array(b), function (x) { return ('0' + x.toString(16)).slice(-2); }).join(''); });
+  }
+
+  /* ---- screens ---- */
   var gate = null, mode = 'in';
   function h(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
   function niceErr(e) {
@@ -54,79 +97,212 @@
     if (/weak-password/.test(c)) return 'Use at least 8 characters for your password.';
     if (/invalid-email/.test(c)) return 'Check the email address.';
     if (/too-many-requests/.test(c)) return 'Too many tries. Wait a few minutes, then try again.';
-    if (/network/.test(c)) return 'No connection. Check your internet and try again.';
+    if (/network|unavailable/.test(c)) return 'No connection. Check your internet and try again.';
+    if (/permission/.test(c)) return 'That isn\'t allowed for this account.';
     return 'Something went wrong (' + c + '). Try again.';
   }
-  function showGate() {
+  function card(titleText, subText) {
     if (gate) gate.remove();
     gate = h('div', 'stw-gate'); gate.setAttribute('role', 'dialog'); gate.setAttribute('aria-modal', 'true'); gate.setAttribute('aria-labelledby', 'stw-h');
-    var card = h('div', 'stw-card');
-    var brand = h('div', 'stw-brand', 'SafeTrain Athletics');
-    var title = h('h2', null, mode === 'up' ? 'Create your account' : mode === 'reset' ? 'Reset your password' : 'Sign in'); title.id = 'stw-h';
-    var sub = h('p', 'stw-sub', mode === 'up' ? 'Use your own email. Athletes under 18 will be asked for a parent\'s OK inside the app.' : mode === 'reset' ? 'We\'ll email you a link to set a new password.' : 'Training and injury prevention, compared against your own baseline.');
+    var c = h('div', 'stw-card'); c.appendChild(h('div', 'stw-brand', 'SafeTrain Athletics'));
+    var t = h('h2', null, titleText); t.id = 'stw-h'; c.appendChild(t);
+    if (subText) c.appendChild(h('p', 'stw-sub', subText));
+    gate.appendChild(c); (document.body || document.documentElement).appendChild(gate); return c;
+  }
+  function btn(text, cls, id, fn) { var b = h('button', cls || 'stw-go', text); b.type = 'button'; if (id) b.id = id; if (fn) b.addEventListener('click', fn); return b; }
+  function input(type, id, ph, ac) { var i = h('input'); i.type = type; i.id = id; i.placeholder = ph; i.setAttribute('aria-label', ph); if (ac) i.autocomplete = ac; return i; }
+  function errLine(id) { var e = h('p', 'stw-err'); e.id = id || 'stw-err'; e.setAttribute('role', 'alert'); return e; }
+  function legal(c) { c.appendChild(h('p', 'stw-fine', 'Beta version. SafeTrain does not diagnose injuries. Questions or feedback: github.com/SafeTrainAthletics/safetrain-beta')); }
+
+  function showSignIn() {
+    var c = card(mode === 'up' ? 'Create your account' : mode === 'reset' ? 'Reset your password' : 'Sign in',
+      mode === 'up' ? 'Use your own email. Next you\'ll join your team with its code, start a team, or train on your own.' : mode === 'reset' ? 'We\'ll email you a link to set a new password.' : 'Training and injury prevention, compared against your own baseline.');
     var f = h('form'); f.noValidate = true;
-    var em = h('input'); em.type = 'email'; em.id = 'stw-email'; em.autocomplete = 'email'; em.placeholder = 'Email'; em.setAttribute('aria-label', 'Email'); em.required = true;
-    var pw = h('input'); pw.type = 'password'; pw.id = 'stw-pass'; pw.autocomplete = mode === 'up' ? 'new-password' : 'current-password'; pw.placeholder = mode === 'up' ? 'Password (8+ characters)' : 'Password'; pw.setAttribute('aria-label', 'Password'); pw.minLength = 8;
-    var err = h('p', 'stw-err'); err.setAttribute('role', 'alert'); err.id = 'stw-err';
-    var go = h('button', 'stw-go', mode === 'up' ? 'Create account' : mode === 'reset' ? 'Send reset link' : 'Sign in'); go.type = 'submit'; go.id = 'stw-go';
+    var em = input('email', 'stw-email', 'Email', 'email');
+    var pw = input('password', 'stw-pass', mode === 'up' ? 'Password (8+ characters)' : 'Password', mode === 'up' ? 'new-password' : 'current-password');
+    var err = errLine(), label = mode === 'up' ? 'Create account' : mode === 'reset' ? 'Send reset link' : 'Sign in';
+    var go = h('button', 'stw-go', label); go.type = 'submit'; go.id = 'stw-go';
     f.appendChild(em); if (mode !== 'reset') f.appendChild(pw); f.appendChild(err); f.appendChild(go);
     f.addEventListener('submit', function (ev) {
-      ev.preventDefault(); err.textContent = '';
+      ev.preventDefault(); err.textContent = ''; err.className = 'stw-err';
       var e1 = em.value.trim(), p1 = pw.value;
       if (!/^\S+@\S+\.\S+$/.test(e1)) { err.textContent = 'Enter your email.'; return; }
       if (mode !== 'reset' && p1.length < (mode === 'up' ? 8 : 1)) { err.textContent = mode === 'up' ? 'Use at least 8 characters for your password.' : 'Enter your password.'; return; }
       go.disabled = true; go.textContent = 'One moment…';
-      var p = mode === 'up' ? auth.createUserWithEmailAndPassword(e1, p1).then(function (c) { try { c.user.sendEmailVerification(); } catch (x) {} })
-        : mode === 'reset' ? auth.sendPasswordResetEmail(e1).then(function () { mode = 'in'; showGate(); var n = document.getElementById('stw-err'); if (n) { n.className = 'stw-ok'; n.textContent = 'Check your email for the reset link.'; } })
+      var p = mode === 'up' ? auth.createUserWithEmailAndPassword(e1, p1).then(function (cr) { try { cr.user.sendEmailVerification(); } catch (x) {} })
+        : mode === 'reset' ? auth.sendPasswordResetEmail(e1).then(function () { mode = 'in'; showSignIn(); var n = document.getElementById('stw-err'); if (n) { n.className = 'stw-ok'; n.textContent = 'Check your email for the reset link.'; } })
         : auth.signInWithEmailAndPassword(e1, p1);
-      p.catch(function (x) { go.disabled = false; go.textContent = mode === 'up' ? 'Create account' : mode === 'reset' ? 'Send reset link' : 'Sign in'; err.textContent = niceErr(x); });
+      p.catch(function (x) { go.disabled = false; go.textContent = label; err.textContent = niceErr(x); });
     });
+    c.appendChild(f);
     var alt = h('div', 'stw-alt');
-    function link(t, m, id) { var b = h('button', 'stw-link', t); b.type = 'button'; b.id = id; b.addEventListener('click', function () { mode = m; showGate(); }); return b; }
+    function link(t, m, id) { return btn(t, 'stw-link', id, function () { mode = m; showSignIn(); }); }
     if (mode === 'in') { alt.appendChild(link('Create an account', 'up', 'stw-to-up')); alt.appendChild(link('Forgot password?', 'reset', 'stw-to-reset')); }
     else alt.appendChild(link('Back to sign in', 'in', 'stw-to-in'));
-    var legal = h('p', 'stw-fine', 'Beta version. SafeTrain does not diagnose injuries. Questions or feedback: github.com/SafeTrainAthletics/safetrain-beta');
-    card.appendChild(brand); card.appendChild(title); card.appendChild(sub); card.appendChild(f); card.appendChild(alt); card.appendChild(legal);
-    gate.appendChild(card); document.body.appendChild(gate);
+    c.appendChild(alt); legal(c);
     setTimeout(function () { em.focus(); }, 30);
   }
-  function hideGate() { if (gate) { gate.remove(); gate = null; } }
-  function accountBar(u, admin) {
-    var bar = h('div', 'stw-bar'); bar.id = 'stw-bar';
-    bar.appendChild(h('span', null, 'Signed in as ' + u.email));
-    if (admin) { var b = h('span', 'stw-admin', 'Admin'); b.id = 'stw-admin'; b.title = 'SafeTrain owner: approves staff and sees everything except people\'s private data'; bar.appendChild(b); }
-    else if ((u.email || '').toLowerCase() === OWNER_EMAIL && !u.emailVerified) {
-      var vb = h('button', 'stw-link', 'Verify email to unlock admin'); vb.type = 'button'; vb.id = 'stw-verify';
-      vb.addEventListener('click', function () { u.sendEmailVerification().then(function () { vb.textContent = 'Link sent. Open it, then reload this page.'; vb.disabled = true; }, function (e) { vb.textContent = niceErr(e); }); });
-      bar.appendChild(vb);
-    }
-    var so = h('button', 'stw-link', 'Sign out'); so.type = 'button'; so.id = 'stw-signout';
-    so.addEventListener('click', function () { auth.signOut().then(function () { location.reload(); }); });
-    bar.appendChild(so); document.body.appendChild(bar);
+
+  /* ---- teams ---- */
+  var U = null, ADMIN = false, ACC = { teams: {}, current: null };
+  function accRef() { return fs.doc('accounts/' + U.uid); }
+  function saveAcc() { return accRef().set({ teams: ACC.teams || {}, current: ACC.current || null, ts: Date.now() }); }
+  function loadAcc() { return accRef().get().then(function (s) { var d = s.exists ? s.data() : {}; ACC = { teams: (d && d.teams) || {}, current: (d && d.current) || null }; }, function () { ACC = { teams: {}, current: null }; }); }
+  function teamDoc(tid) { return fs.doc('teams/' + tid).get().then(function (s) { return s.exists ? s.data() : null; }); }
+  function isMember(tid) { return fs.doc('teams/' + tid + '/members/' + U.uid).get().then(function (s) { return s.exists; }, function () { return false; }); }
+  function ensureSolo() {
+    if (!ADMIN) return Promise.resolve();
+    return fs.doc('teams/' + SOLO).get().then(function (s) {
+      if (s.exists) return;
+      return fs.doc('teams/' + SOLO).set({ name: 'On my own', owner: U.uid, ownerEmail: ADMIN_EMAIL, created: Date.now(), solo: true });
+    }).catch(function (e) { console.warn('solo space', e && e.code); });
+  }
+  function enterTeam(tid, name) {
+    TID = tid; ACC.teams = ACC.teams || {}; ACC.teams[tid] = name || ACC.teams[tid] || 'Team'; ACC.current = tid;
+    return saveAcc().catch(function () {}).then(function () { return teamDoc(tid).catch(function () { return null; }); }).then(function (t) {
+      var owner = ADMIN || !!(t && t.owner === U.uid);
+      hideGate(); accountBar(t ? (t.solo ? 'On my own' : t.name) : ACC.teams[tid]);
+      window.STWeb.team = { id: tid, name: t ? t.name : ACC.teams[tid], solo: tid === SOLO, owner: owner };
+      window.STWeb.joined = true;
+      resolveConn({ db: db, uid: U.uid, canEdit: true, isOwner: owner, canWrite: true });
+    });
+  }
+  function joinWithCode(code) {
+    if (jcNorm(code).length !== 10) return Promise.reject({ msg: 'Team codes have 10 letters and numbers, like ABCDE-23456.' });
+    return jcHash(code).then(function (hs) {
+      return fs.doc('teamcodes/' + hs).get().then(function (s) {
+        if (!s.exists || !s.data().tid) throw { msg: 'That code doesn\'t match a team. Check it with your coach or athletic trainer.' };
+        var tid = s.data().tid;
+        return fs.doc('teams/' + tid + '/members/' + U.uid).set({ role: 'athlete', via: hs, ts: Date.now(), email: U.email || '' }).then(function () {
+          return teamDoc(tid).catch(function () { return null; }).then(function (t) { return enterTeam(tid, t && t.name); });
+        });
+      });
+    });
+  }
+  function createTeam(name, role) {
+    var tid = fs.collection('teams').doc().id;
+    return fs.doc('teams/' + tid).set({ name: name, owner: U.uid, ownerEmail: U.email || '', created: Date.now() })
+      .then(function () { return fs.doc('teams/' + tid + '/members/' + U.uid).set({ role: 'owner', ts: Date.now(), email: U.email || '' }); })
+      .then(function () { return fs.doc('teams/' + tid + '/config/settings').set(enc({ convDefault: 'private', teamName: name, groups: [] })); })
+      .then(function () { return fs.doc('teams/' + tid + '/staff/' + U.uid).set(enc({ role: role })); })
+      .then(function () { try { localStorage.setItem('ct.role', role); } catch (e) {} return enterTeam(tid, name); });
+  }
+  function joinSolo() {
+    return fs.doc('teams/' + SOLO + '/members/' + U.uid).set({ role: 'athlete', ts: Date.now(), email: U.email || '' }).then(function () { return enterTeam(SOLO, 'On my own'); });
   }
 
+  function showTeamPicker(note) {
+    var c = card('Choose your team', 'Each team is private: athletes see only their own team, and staff see only the teams they belong to.');
+    if (note) { var n = h('p', 'stw-ok', note); c.appendChild(n); }
+    var mine = Object.keys(ACC.teams || {});
+    if (mine.length) {
+      c.appendChild(h('h3', 'stw-h3', 'Your teams'));
+      var list = h('div', 'stw-list');
+      mine.forEach(function (tid) { list.appendChild(btn(ACC.teams[tid] || 'Team', 'stw-item', 'stw-team-' + tid, function () { open(tid); })); });
+      c.appendChild(list);
+    }
+    /* join */
+    c.appendChild(h('h3', 'stw-h3', 'Join a team'));
+    var jf = h('form'); jf.noValidate = true;
+    var code = input('text', 'stw-code', 'Team code (XXXXX-XXXXX)', 'off'); code.maxLength = 14; code.autocapitalize = 'characters';
+    var je = errLine('stw-join-err'), jb = h('button', 'stw-go', 'Join team'); jb.type = 'submit'; jb.id = 'stw-join';
+    jf.appendChild(code); jf.appendChild(je); jf.appendChild(jb); c.appendChild(jf);
+    jf.addEventListener('submit', function (ev) {
+      ev.preventDefault(); je.textContent = ''; jb.disabled = true; jb.textContent = 'Checking…';
+      joinWithCode(code.value).catch(function (x) { jb.disabled = false; jb.textContent = 'Join team'; je.textContent = (x && x.msg) || niceErr(x); });
+    });
+    /* create */
+    var more = h('details', 'stw-more'); more.id = 'stw-create';
+    more.appendChild(h('summary', null, 'Coach or athletic trainer? Start a team'));
+    var cf = h('form'); cf.noValidate = true;
+    var tn = input('text', 'stw-team-name', 'Team name, e.g. Varsity football', 'off'); tn.maxLength = 40;
+    var rs = h('div', 'stw-seg'), role = 'coach';
+    [['coach', 'Coach'], ['at', 'Athletic trainer']].forEach(function (r) {
+      var b = btn(r[1], 'stw-chip' + (r[0] === role ? ' on' : ''), 'stw-role-' + r[0], function () { role = r[0]; Array.prototype.forEach.call(rs.children, function (x) { x.classList.toggle('on', x === b); }); });
+      b.setAttribute('aria-pressed', r[0] === role ? 'true' : 'false'); rs.appendChild(b);
+    });
+    var ce = errLine('stw-create-err'), cb = h('button', 'stw-go', 'Create team'); cb.type = 'submit'; cb.id = 'stw-create-go';
+    cf.appendChild(tn); cf.appendChild(rs); cf.appendChild(h('p', 'stw-fine', 'You\'ll own the team: you make its join code, approve your staff, and see your athletes. Nobody outside the team can see it.')); cf.appendChild(ce); cf.appendChild(cb);
+    cf.addEventListener('submit', function (ev) {
+      ev.preventDefault(); ce.textContent = '';
+      var nm = tn.value.trim(); if (nm.length < 2) { ce.textContent = 'Give the team a name.'; return; }
+      cb.disabled = true; cb.textContent = 'Creating…';
+      createTeam(nm.slice(0, 40), role).catch(function (x) { cb.disabled = false; cb.textContent = 'Create team'; ce.textContent = niceErr(x); });
+    });
+    more.appendChild(cf); c.appendChild(more);
+    /* solo */
+    c.appendChild(btn('Train on my own (no team)', 'stw-link', 'stw-solo', function () { joinSolo().catch(function (x) { je.textContent = niceErr(x); }); }));
+    /* admin */
+    if (ADMIN) {
+      var ad = h('details', 'stw-more'); ad.id = 'stw-admin-teams'; ad.appendChild(h('summary', null, 'Admin: all teams'));
+      var al = h('div', 'stw-list'); al.appendChild(h('p', 'stw-fine', 'Loading…')); ad.appendChild(al); c.appendChild(ad);
+      ad.addEventListener('toggle', function () {
+        if (!ad.open || ad._loaded) return; ad._loaded = true;
+        fs.collection('teams').get().then(function (q) {
+          al.textContent = '';
+          if (!q.docs.length) { al.appendChild(h('p', 'stw-fine', 'No teams yet.')); return; }
+          q.docs.forEach(function (d) { var t = d.data() || {}; var b = btn((t.solo ? 'On my own (solo lifters)' : t.name || d.id) + (t.ownerEmail ? ' · ' + t.ownerEmail : ''), 'stw-item', 'stw-admin-' + d.id, function () { enterTeam(d.id, t.solo ? 'On my own' : t.name); }); al.appendChild(b); });
+        }, function (e) { al.textContent = ''; al.appendChild(h('p', 'stw-err', niceErr(e))); });
+      });
+    }
+    var out = h('div', 'stw-alt'); out.appendChild(h('span', 'stw-fine', 'Signed in as ' + (U.email || ''))); out.appendChild(btn('Sign out', 'stw-link', 'stw-signout-pick', signOut)); c.appendChild(out);
+    function open(tid) {
+      if (ADMIN) { enterTeam(tid); return; }
+      isMember(tid).then(function (ok) {
+        if (ok) enterTeam(tid);
+        else { delete ACC.teams[tid]; if (ACC.current === tid) ACC.current = null; saveAcc().catch(function () {}); showTeamPicker('You\'re no longer on that team. Join again with a new code, or pick another team.'); }
+      });
+    }
+  }
+  function signOut() { try { localStorage.removeItem('ct.role'); } catch (e) {} auth.signOut().then(function () { location.reload(); }); }
+  function accountBar(teamName) {
+    var old = document.getElementById('stw-bar'); if (old) old.remove();
+    var bar = h('div', 'stw-bar'); bar.id = 'stw-bar';
+    bar.appendChild(h('span', null, 'Signed in as ' + U.email));
+    if (teamName) { var tb = h('span', 'stw-teamname', teamName); tb.id = 'stw-team'; bar.appendChild(tb); }
+    if (ADMIN) { var b = h('span', 'stw-admin', 'Admin'); b.id = 'stw-admin'; b.title = 'SafeTrain admin: above every team. Sees everything except people\'s private data.'; bar.appendChild(b); }
+    else if ((U.email || '').toLowerCase() === ADMIN_EMAIL && !U.emailVerified) {
+      var vb = btn('Verify email to unlock admin', 'stw-link', 'stw-verify', function () { U.sendEmailVerification().then(function () { vb.textContent = 'Link sent. Open it, then reload this page.'; vb.disabled = true; }, function (e) { vb.textContent = niceErr(e); }); });
+      bar.appendChild(vb);
+    }
+    bar.appendChild(btn('Switch team', 'stw-link', 'stw-switch', function () { ACC.current = null; saveAcc().catch(function () {}).then(function () { try { localStorage.removeItem('ct.role'); } catch (e) {} location.reload(); }); }));
+    bar.appendChild(btn('Sign out', 'stw-link', 'stw-signout', signOut));
+    document.body.appendChild(bar);
+  }
+  function hideGate() { if (gate) { gate.remove(); gate = null; } }
+
   var css = document.createElement('style');
-  css.textContent = '.stw-gate{position:fixed;inset:0;z-index:100;background:var(--bg);display:flex;align-items:center;justify-content:center;padding:24px max(16px,env(safe-area-inset-left,0px));overflow:auto}' +
-    '.stw-card{width:100%;max-width:400px;background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:28px 24px;display:flex;flex-direction:column;gap:12px;box-shadow:0 8px 30px rgba(0,0,0,.08)}' +
-    '.stw-brand{font-weight:800;letter-spacing:.02em;color:var(--accent);font-size:15px}.stw-card h2{margin:0;font-size:24px}.stw-sub{margin:0;color:var(--muted);line-height:1.45}' +
+  css.textContent = '.stw-gate{position:fixed;inset:0;z-index:100;background:var(--bg);display:flex;align-items:flex-start;justify-content:center;padding:max(24px,env(safe-area-inset-top,0px)) max(16px,env(safe-area-inset-right,0px)) 24px max(16px,env(safe-area-inset-left,0px));overflow:auto}' +
+    '.stw-card{width:100%;max-width:420px;margin:auto 0;background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:28px 24px;display:flex;flex-direction:column;gap:12px;box-shadow:0 8px 30px rgba(0,0,0,.08)}' +
+    '.stw-brand{font-weight:800;letter-spacing:.02em;color:var(--accent);font-size:15px}.stw-card h2{margin:0;font-size:24px}.stw-h3{margin:8px 0 0;font-size:15px}.stw-sub{margin:0;color:var(--muted);line-height:1.45}' +
     '.stw-card form{display:flex;flex-direction:column;gap:10px;margin-top:4px}.stw-card input{font:inherit;font-size:16px;padding:12px 14px;border-radius:10px;border:1px solid var(--line);background:var(--surface-2);color:var(--ink)}' +
     '.stw-go{font:inherit;font-weight:700;font-size:16px;padding:12px;border:0;border-radius:10px;background:var(--accent);color:var(--accent-ink);cursor:pointer}.stw-go:disabled{opacity:.6}' +
-    '.stw-err{margin:0;color:var(--flag);min-height:1em;font-size:14px}.stw-ok{margin:0;color:var(--ok);font-size:14px}.stw-alt{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}' +
-    '.stw-link{font:inherit;background:none;border:0;color:var(--accent);cursor:pointer;padding:4px 0;font-weight:600}.stw-fine{margin:6px 0 0;color:var(--muted);font-size:12px;line-height:1.4}' +
-    '.stw-admin{background:var(--accent);color:var(--accent-ink);font-weight:700;font-size:12px;padding:2px 10px;border-radius:99px}.stw-bar{display:flex;gap:12px;justify-content:center;align-items:center;flex-wrap:wrap;color:var(--muted);font-size:13px;padding:16px 16px calc(16px + env(safe-area-inset-bottom,0px))}';
+    '.stw-err{margin:0;color:var(--flag);min-height:1em;font-size:14px}.stw-ok{margin:0;color:var(--ok);font-size:14px}.stw-alt{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}' +
+    '.stw-link{font:inherit;background:none;border:0;color:var(--accent);cursor:pointer;padding:6px 0;font-weight:600;text-align:left}.stw-link:disabled{color:var(--muted)}.stw-fine{margin:0;color:var(--muted);font-size:12px;line-height:1.4}' +
+    '.stw-list{display:flex;flex-direction:column;gap:6px}.stw-item{font:inherit;text-align:left;padding:12px 14px;border-radius:10px;border:1px solid var(--line);background:var(--surface-2);color:var(--ink);cursor:pointer;font-weight:600}' +
+    '.stw-more{border-top:1px solid var(--line);padding-top:10px}.stw-more summary{cursor:pointer;font-weight:600;color:var(--accent);padding:4px 0}' +
+    '.stw-seg{display:flex;gap:8px;flex-wrap:wrap}.stw-chip{font:inherit;padding:8px 14px;border-radius:99px;border:1px solid var(--line);background:var(--surface-2);color:var(--ink);cursor:pointer}.stw-chip.on{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:700}' +
+    '.stw-admin{background:var(--accent);color:var(--accent-ink);font-weight:700;font-size:12px;padding:2px 10px;border-radius:99px}.stw-teamname{font-weight:700;color:var(--ink)}' +
+    '.stw-bar{display:flex;gap:12px;justify-content:center;align-items:center;flex-wrap:wrap;color:var(--muted);font-size:13px;padding:16px 16px calc(16px + env(safe-area-inset-bottom,0px))}';
   document.head.appendChild(css);
 
   var resolveConn = null, connP = new Promise(function (r) { resolveConn = r; }), started = false;
+  function whenBody(fn) { if (document.body) fn(); else document.addEventListener('DOMContentLoaded', fn); }
   auth.onAuthStateChanged(function (u) {
-    if (!u) { if (started) { location.reload(); return; } showGate(); return; }
-    if (started) return; started = true; hideGate();
-    if ((u.email || '').toLowerCase() === OWNER_EMAIL && u.emailVerified) { try { u.getIdToken(true); } catch (e) {} }
-    var isOwner = (u.email || '').toLowerCase() === OWNER_EMAIL && !!u.emailVerified;
-    var go = function () { accountBar(u, isOwner); resolveConn({ db: db, uid: u.uid, canEdit: true, isOwner: isOwner, canWrite: true }); };
-    if (document.body) go(); else document.addEventListener('DOMContentLoaded', go);
+    if (!u) { if (started) { location.reload(); return; } whenBody(showSignIn); return; }
+    if (started) return; started = true; U = u;
+    ADMIN = (u.email || '').toLowerCase() === ADMIN_EMAIL && !!u.emailVerified;
+    var tok = ADMIN ? u.getIdToken(true).catch(function () {}) : Promise.resolve();
+    tok.then(loadAcc).then(ensureSolo).then(function () {
+      whenBody(function () {
+        var cur = ACC.current;
+        if (!cur) { showTeamPicker(); return; }
+        (ADMIN ? Promise.resolve(true) : isMember(cur)).then(function (ok) { if (ok) enterTeam(cur); else { delete ACC.teams[cur]; ACC.current = null; saveAcc().catch(function () {}); showTeamPicker('You\'re no longer on that team.'); } });
+      });
+    });
   });
 
-  window.STWeb = { url: location.origin + location.pathname, connect: function () { return connP; }, auth: auth };
+  window.STWeb = { url: location.origin + location.pathname, connect: function () { return connP; }, auth: auth, team: null, joined: false };
 })();
 </script></head><body><title>SafeTrain Athletics</title>
 <meta name="claude:viewport-fit-sides" content="cover">
@@ -2470,7 +2646,7 @@ window.Complaint = (function () {
     }
     if (changing && F.mode === 'solo') p.appendChild(el('p', 'fine', 'Staff will no longer see your record. What they already saw may still be in their own notes.'));
     var jk = F.mode === 'team' ? 'team' : F.mode === 'rehab' ? 'pt' : '', jf = null;
-    if (changing && jk && jcNeeded(jk) && (joining || cur === 'solo')) { jf = jcCodeField(jk); p.appendChild(jf.node); }
+    if (changing && jk && jcAsk(jk) && (joining || cur === 'solo')) { jf = jcCodeField(jk); p.appendChild(jf.node); }
     var er = el('p', 'err'); er.setAttribute('role', 'alert'); er.id = 'tj-err'; p.appendChild(er);
     if (changing) {
       var b = el('button', null, F.mode === 'solo' ? 'Leave and train on my own' : cur === 'solo' ? (F.mode === 'team' ? 'Join the team' : 'Join the program') : 'Save'); b.type = 'button'; b.id = 'tj-save'; p.appendChild(b);
@@ -4383,9 +4559,11 @@ window.Complaint = (function () {
     var enc = new TextEncoder(), sub = crypto.subtle;
     return sub.importKey('raw', enc.encode(jcNorm(code)), 'PBKDF2', false, ['deriveBits']).then(function (k) { return sub.deriveBits({ name: 'PBKDF2', salt: enc.encode('ct-join-v1'), iterations: 120000, hash: 'SHA-256' }, k, 256); }).then(function (b) { return Array.prototype.map.call(new Uint8Array(b), function (x) { return ('0' + x.toString(16)).slice(-2); }).join(''); });
   }
+  function jcAsk(kind) { return jcNeeded(kind) && !(window.STWeb && window.STWeb.joined); }
   function jcNeeded(kind) { var h = S.settings && S.settings.joinHash; return !!(h && h[kind]); }
   /* resolves '' when fine, or a message */
   function jcCheck(kind, typed) {
+    if (window.STWeb && window.STWeb.joined) return Promise.resolve(''); /* the web version already checked the code when they joined the team */
     if (!jcNeeded(kind)) return Promise.resolve('');
     if (jcNorm(typed).length !== 10) return Promise.resolve('Enter the ' + (kind === 'pt' ? 'program' : 'team') + ' code your ' + (kind === 'pt' ? 'physical therapist or athletic trainer' : 'coach or athletic trainer') + ' gave you. It has 10 letters and numbers.');
     return jcHash(typed).then(function (h) { return h === S.settings.joinHash[kind] ? '' : 'That code is not right. Check it with your ' + (kind === 'pt' ? 'physical therapist or athletic trainer' : 'coach or athletic trainer') + '.'; });
@@ -5991,7 +6169,7 @@ window.Complaint = (function () {
       var cl = el('label', 'check'), cc = el('input'); cc.type = 'checkbox'; cc.id = 'j-consent'; cl.appendChild(cc); cl.appendChild(document.createTextNode('I understand who can see my record and my complaints, as described above.')); cl.hidden = true; f.appendChild(cl);
       var jw = el('div'); f.appendChild(jw); var jfS = null;
       function syncP() { var v = (pr0.filter(function (r) { return r.checked; })[0] || {}).value, o = PUR.filter(function (x) { return x[0] === v; })[0]; ex.textContent = o ? o[2] : ''; cl.hidden = !(v && v !== 'solo');
-        var jk2 = v === 'team' ? 'team' : v === 'rehab' ? 'pt' : ''; if (jk2 && jcNeeded(jk2)) { if (!jfS || jfS.kind !== jk2) { jw.textContent = ''; jfS = jcCodeField(jk2); jfS.kind = jk2; jw.appendChild(jfS.node); } } else { jw.textContent = ''; jfS = null; } }
+        var jk2 = v === 'team' ? 'team' : v === 'rehab' ? 'pt' : ''; if (jk2 && jcAsk(jk2)) { if (!jfS || jfS.kind !== jk2) { jw.textContent = ''; jfS = jcCodeField(jk2); jfS.kind = jk2; jw.appendChild(jfS.node); } } else { jw.textContent = ''; jfS = null; } }
       pr0.forEach(function (r) { r.addEventListener('change', syncP); });
       var al = el('label', 'check'), ac = el('input'); ac.type = 'checkbox'; ac.id = 'j-13'; al.appendChild(ac); al.appendChild(document.createTextNode('I am 13 or older.')); f.appendChild(al);
       var pfw = parentFields(); f.appendChild(pfw.node);
@@ -6175,7 +6353,7 @@ window.Complaint = (function () {
   }
   function staffAccessPanel() {
     var p = el('section', 'panel'); p.appendChild(el('h2', null, 'Staff access'));
-    p.appendChild(el('p', 'fine', 'You, the owner, get the staff screen automatically. Others with edit access start as athletes and can ask for staff access, which only you can approve. Anyone with edit access can still read stored data, so approve carefully.'));
+    p.appendChild(el('p', 'fine', window.STWeb ? 'You, the team owner, get the staff screen automatically. Assistant coaches and athletic trainers join with the team code, then ask for staff access from their menu. Only you can approve it, and you can remove it any time.' : 'You, the owner, get the staff screen automatically. Others with edit access start as athletes and can ask for staff access, which only you can approve. Anyone with edit access can still read stored data, so approve carefully.'));
     var rq = Object.keys(S.reqs), ap = Object.keys(S.approvedList);
     p.appendChild(el('h3', null, 'Waiting for approval'));
     if (!rq.length) p.appendChild(el('p', 'empty', 'No requests.'));
@@ -6205,7 +6383,7 @@ window.Complaint = (function () {
   }
   function teamNamePanel() {
     var p = el('section', 'panel'); p.appendChild(el('h2', null, 'Team name'));
-    p.appendChild(el('p', 'fine', 'Shown at the top for everyone who opens this copy. For a separate roster, use a separate copy of the page.'));
+    p.appendChild(el('p', 'fine', window.STWeb ? 'Shown at the top for everyone on this team. Each team in SafeTrain has its own private roster.' : 'Shown at the top for everyone who opens this copy. For a separate roster, use a separate copy of the page.'));
     var row = el('div', 'seg'), i = inp('team-name', 'text', 'e.g. Varsity football'); i.maxLength = 40; i.value = S.settings.teamName || ''; i.setAttribute('aria-label', 'Team name');
     var b = el('button', 'small', 'Save name'); b.type = 'button'; b.addEventListener('click', function () { saveSettings({ teamName: i.value.trim().slice(0, 40) }); render(); });
     row.appendChild(i); row.appendChild(b); p.appendChild(row); return p;
