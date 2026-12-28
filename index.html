@@ -245,6 +245,14 @@
         }, function (e) { al.textContent = ''; al.appendChild(h('p', 'stw-err', niceErr(e))); });
       });
     }
+    if (!ADMIN && (U.email || '').toLowerCase() === ADMIN_EMAIL) {
+      var vbox = h('div', 'stw-verifybox'); vbox.id = 'stw-verifybox';
+      vbox.appendChild(h('p', 'stw-sub', 'This is the SafeTrain admin account, but its email isn\'t verified yet, so admin powers are off.'));
+      var vs = h('p', 'stw-ok'); vs.id = 'stw-verify-msg';
+      vbox.appendChild(btn('Send verification email', 'stw-go', 'stw-verify-send', function () { U.sendEmailVerification().then(function () { vs.textContent = 'Sent. Open the email, click the link, then tap "I\'ve verified".'; }, function (e) { vs.className = 'stw-err'; vs.textContent = niceErr(e); }); }));
+      vbox.appendChild(btn('I\'ve verified', 'stw-link', 'stw-verify-done', function () { U.reload().then(function () { return U.getIdToken(true); }).then(function () { location.reload(); }); }));
+      vbox.appendChild(vs); c.insertBefore(vbox, c.children[2] || null);
+    }
     var out = h('div', 'stw-alt'); out.appendChild(h('span', 'stw-fine', 'Signed in as ' + (U.email || ''))); out.appendChild(btn('Sign out', 'stw-link', 'stw-signout-pick', signOut)); c.appendChild(out);
     function open(tid) {
       if (ADMIN) { enterTeam(tid); return; }
@@ -282,7 +290,7 @@
     '.stw-list{display:flex;flex-direction:column;gap:6px}.stw-item{font:inherit;text-align:left;padding:12px 14px;border-radius:10px;border:1px solid var(--line);background:var(--surface-2);color:var(--ink);cursor:pointer;font-weight:600}' +
     '.stw-more{border-top:1px solid var(--line);padding-top:10px}.stw-more summary{cursor:pointer;font-weight:600;color:var(--accent);padding:4px 0}' +
     '.stw-seg{display:flex;gap:8px;flex-wrap:wrap}.stw-chip{font:inherit;padding:8px 14px;border-radius:99px;border:1px solid var(--line);background:var(--surface-2);color:var(--ink);cursor:pointer}.stw-chip.on{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:700}' +
-    '.stw-admin{background:var(--accent);color:var(--accent-ink);font-weight:700;font-size:12px;padding:2px 10px;border-radius:99px}.stw-teamname{font-weight:700;color:var(--ink)}' +
+    '.stw-verifybox{border:1px solid var(--accent);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:8px}.stw-admin{background:var(--accent);color:var(--accent-ink);font-weight:700;font-size:12px;padding:2px 10px;border-radius:99px}.stw-teamname{font-weight:700;color:var(--ink)}' +
     '.stw-bar{display:flex;gap:12px;justify-content:center;align-items:center;flex-wrap:wrap;color:var(--muted);font-size:13px;padding:16px 16px calc(16px + env(safe-area-inset-bottom,0px))}';
   document.head.appendChild(css);
 
@@ -291,6 +299,9 @@
   auth.onAuthStateChanged(function (u) {
     if (!u) { if (started) { location.reload(); return; } whenBody(showSignIn); return; }
     if (started) return; started = true; U = u;
+    (u.emailVerified ? Promise.resolve() : u.reload().catch(function () {})).then(function () { start(u); });
+  });
+  function start(u) {
     ADMIN = (u.email || '').toLowerCase() === ADMIN_EMAIL && !!u.emailVerified;
     var tok = ADMIN ? u.getIdToken(true).catch(function () {}) : Promise.resolve();
     tok.then(loadAcc).then(ensureSolo).then(function () {
@@ -300,7 +311,7 @@
         (ADMIN ? Promise.resolve(true) : isMember(cur)).then(function (ok) { if (ok) enterTeam(cur); else { delete ACC.teams[cur]; ACC.current = null; saveAcc().catch(function () {}); showTeamPicker('You\'re no longer on that team.'); } });
       });
     });
-  });
+  }
 
   window.STWeb = { url: location.origin + location.pathname, connect: function () { return connP; }, auth: auth, team: null, joined: false };
 })();
