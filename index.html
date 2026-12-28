@@ -91,9 +91,15 @@
     setTimeout(function () { em.focus(); }, 30);
   }
   function hideGate() { if (gate) { gate.remove(); gate = null; } }
-  function accountBar(u) {
+  function accountBar(u, admin) {
     var bar = h('div', 'stw-bar'); bar.id = 'stw-bar';
     bar.appendChild(h('span', null, 'Signed in as ' + u.email));
+    if (admin) { var b = h('span', 'stw-admin', 'Admin'); b.id = 'stw-admin'; b.title = 'SafeTrain owner: approves staff and sees everything except people\'s private data'; bar.appendChild(b); }
+    else if ((u.email || '').toLowerCase() === OWNER_EMAIL && !u.emailVerified) {
+      var vb = h('button', 'stw-link', 'Verify email to unlock admin'); vb.type = 'button'; vb.id = 'stw-verify';
+      vb.addEventListener('click', function () { u.sendEmailVerification().then(function () { vb.textContent = 'Link sent. Open it, then reload this page.'; vb.disabled = true; }, function (e) { vb.textContent = niceErr(e); }); });
+      bar.appendChild(vb);
+    }
     var so = h('button', 'stw-link', 'Sign out'); so.type = 'button'; so.id = 'stw-signout';
     so.addEventListener('click', function () { auth.signOut().then(function () { location.reload(); }); });
     bar.appendChild(so); document.body.appendChild(bar);
@@ -107,15 +113,16 @@
     '.stw-go{font:inherit;font-weight:700;font-size:16px;padding:12px;border:0;border-radius:10px;background:var(--accent);color:var(--accent-ink);cursor:pointer}.stw-go:disabled{opacity:.6}' +
     '.stw-err{margin:0;color:var(--flag);min-height:1em;font-size:14px}.stw-ok{margin:0;color:var(--ok);font-size:14px}.stw-alt{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}' +
     '.stw-link{font:inherit;background:none;border:0;color:var(--accent);cursor:pointer;padding:4px 0;font-weight:600}.stw-fine{margin:6px 0 0;color:var(--muted);font-size:12px;line-height:1.4}' +
-    '.stw-bar{display:flex;gap:12px;justify-content:center;align-items:center;flex-wrap:wrap;color:var(--muted);font-size:13px;padding:16px 16px calc(16px + env(safe-area-inset-bottom,0px))}';
+    '.stw-admin{background:var(--accent);color:var(--accent-ink);font-weight:700;font-size:12px;padding:2px 10px;border-radius:99px}.stw-bar{display:flex;gap:12px;justify-content:center;align-items:center;flex-wrap:wrap;color:var(--muted);font-size:13px;padding:16px 16px calc(16px + env(safe-area-inset-bottom,0px))}';
   document.head.appendChild(css);
 
   var resolveConn = null, connP = new Promise(function (r) { resolveConn = r; }), started = false;
   auth.onAuthStateChanged(function (u) {
     if (!u) { if (started) { location.reload(); return; } showGate(); return; }
     if (started) return; started = true; hideGate();
+    if ((u.email || '').toLowerCase() === OWNER_EMAIL && u.emailVerified) { try { u.getIdToken(true); } catch (e) {} }
     var isOwner = (u.email || '').toLowerCase() === OWNER_EMAIL && !!u.emailVerified;
-    var go = function () { accountBar(u); resolveConn({ db: db, uid: u.uid, canEdit: true, isOwner: isOwner, canWrite: true }); };
+    var go = function () { accountBar(u, isOwner); resolveConn({ db: db, uid: u.uid, canEdit: true, isOwner: isOwner, canWrite: true }); };
     if (document.body) go(); else document.addEventListener('DOMContentLoaded', go);
   });
 
