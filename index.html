@@ -59,7 +59,9 @@
   function wrapDoc(s) { return (s.exists ? decA(s.data()) : Promise.resolve(null)).then(function (v) { return wrapV(s, v); }); }
   /* run callbacks in order even though decoding is async */
   function ordered(cb) { var chain = Promise.resolve(); return function (p) { chain = chain.then(function () { return p; }).then(cb, function () {}); }; }
-  var lastCodes = {};
+  /* synced: code hashes this page has written to the lookup. firstSeen: the codes stored when the page loaded.
+     (Firestore shows a save back to the page before the save finishes, so the settings snapshot is never used to decide what was written.) */
+  var synced = {}, firstSeen = null;
   /* keep the code lookup in step with the team's join codes (config/settings.joinHash) */
   var lastName = null;
   function syncCodes(d) {
@@ -68,10 +70,10 @@
     }
     var jh = (d && d.joinHash) || {};
     ['team', 'pt'].forEach(function (k) {
-      var h = jh[k] || null, old = lastCodes[k] || null;
-      if (h === old) return; lastCodes[k] = h;
-      if (h) fs.doc('teamcodes/' + h).set({ tid: TID, kind: k, ts: Date.now() }).catch(function (e) { console.warn('code lookup not saved', e && e.code); });
-      if (old) fs.doc('teamcodes/' + old).delete().catch(function () {});
+      var h = jh[k] || null, prev = Object.prototype.hasOwnProperty.call(synced, k) ? synced[k] : (firstSeen ? firstSeen[k] || null : null);
+      if (h && synced[k] !== h) fs.doc('teamcodes/' + h).set({ tid: TID, kind: k, ts: Date.now() }).catch(function (e) { console.warn('code lookup not saved', e && e.code); });
+      if (prev && prev !== h) fs.doc('teamcodes/' + prev).delete().catch(function () {});
+      synced[k] = h;
     });
   }
   function docApi(path) {
@@ -101,7 +103,14 @@
         }, function (e) { throw errOf(e); });
       },
       onSnapshot: function (cb, errCb) {
-        var push = ordered(function (w) { if (isSettings && w.exists) { var v = w.data() || {}; var jh = v.joinHash || {}; lastCodes = { team: jh.team || null, pt: jh.pt || null }; } cb(w); });
+        var push = ordered(function (w) {
+          if (isSettings && w.exists && !firstSeen) {
+            var jh = (w.data() || {}).joinHash || {}; firstSeen = { team: jh.team || null, pt: jh.pt || null };
+            /* repair: a code made before this fix may be missing from the lookup; staff put it back (others are refused, harmlessly) */
+            Object.keys(firstSeen).forEach(function (k) { var hh = firstSeen[k]; if (!hh) return; fs.doc('teamcodes/' + hh).get().then(function (s) { if (!s.exists) return fs.doc('teamcodes/' + hh).set({ tid: TID, kind: k, ts: Date.now() }); }).catch(function () {}); });
+          }
+          cb(w);
+        });
         return ref.onSnapshot(function (s) { push(wrapDoc(s)); }, function (e) { if (errCb) errCb(errOf(e)); });
       }
     };
