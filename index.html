@@ -196,8 +196,8 @@
   /* ---- teams ---- */
   var U = null, ADMIN = false, ACC = { teams: {}, current: null };
   function accRef() { return fs.doc('accounts/' + U.uid); }
-  function saveAcc() { return accRef().set({ teams: ACC.teams || {}, current: ACC.current || null, ts: Date.now() }); }
-  function loadAcc() { return accRef().get().then(function (s) { var d = s.exists ? s.data() : {}; ACC = { teams: (d && d.teams) || {}, current: (d && d.current) || null }; }, function () { ACC = { teams: {}, current: null }; }); }
+  function saveAcc() { return accRef().set({ teams: ACC.teams || {}, current: ACC.current || null, lastTeam: ACC.lastTeam || null, ts: Date.now() }); }
+  function loadAcc() { return accRef().get().then(function (s) { var d = s.exists ? s.data() : {}; ACC = { teams: (d && d.teams) || {}, current: (d && d.current) || null, lastTeam: (d && d.lastTeam) || null }; }, function () { ACC = { teams: {}, current: null, lastTeam: null }; }); }
   function teamDoc(tid) { return fs.doc('teams/' + tid).get().then(function (s) { return s.exists ? s.data() : null; }); }
   function isMember(tid) { return fs.doc('teams/' + tid + '/members/' + U.uid).get().then(function (s) { return s.exists; }, function () { return false; }); }
   function ensureSolo() {
@@ -225,7 +225,7 @@
     TID = tid; ACC.teams = ACC.teams || {}; ACC.teams[tid] = name || ACC.teams[tid] || 'Team'; ACC.current = tid;
     return saveAcc().catch(function () {}).then(function () { return teamDoc(tid).catch(function () { return null; }); }).then(function (t) {
       var owner = tid !== SOLO && (ADMIN || !!(t && t.owner === U.uid)); /* nobody owns the solo space, not even admin */
-      hideGate(); accountBar(t ? (t.solo ? 'On my own' : t.name) : ACC.teams[tid]);
+      hideGate(); accountBar(t ? (t.solo ? 'On my own' : t.name) : ACC.teams[tid], owner);
       window.STWeb.team = { id: tid, name: t ? t.name : ACC.teams[tid], solo: tid === SOLO, owner: owner };
       window.STWeb.joined = true;
       resolveConn({ db: db, uid: U.uid, canEdit: true, isOwner: owner, canWrite: true });
@@ -330,7 +330,23 @@
     }
   }
   function signOut() { try { localStorage.removeItem('ct.role'); } catch (e) {} auth.signOut().then(function () { location.reload(); }); }
-  function accountBar(teamName) {
+  /* coaches and athletic trainers: one tap to their own private training space and back */
+  function goSpace(tid) { try { localStorage.removeItem('ct.role'); } catch (e) {} if (TID && TID !== SOLO) ACC.lastTeam = TID; ACC.current = tid; return saveAcc().then(function () { location.reload(); }); }
+  function personalButtons(bar, owner) {
+    if (TID === SOLO) {
+      var lt = ACC.lastTeam && ACC.teams && ACC.teams[ACC.lastTeam] ? ACC.lastTeam : null;
+      if (lt) bar.appendChild(btn('Back to ' + ACC.teams[lt], 'stw-link', 'stw-back-team', function () { goSpace(lt).catch(function () {}); }));
+      return;
+    }
+    var add = function () {
+      bar.insertBefore(btn('My own training (private)', 'stw-link', 'stw-personal', function () {
+        fs.doc('teams/' + SOLO + '/members/' + U.uid).set({ role: 'athlete', ts: Date.now(), email: U.email || '' }).then(function () { ACC.teams[SOLO] = 'On my own'; return goSpace(SOLO); }).catch(function (e) { var m = document.getElementById('stw-personal'); if (m) m.textContent = niceErr(e); });
+      }), document.getElementById('stw-switch'));
+    };
+    if (owner) { add(); return; }
+    fs.doc('teams/' + TID + '/approved/' + U.uid).get().then(function (s) { if (s.exists) add(); }).catch(function () {});
+  }
+  function accountBar(teamName, owner) {
     var old = document.getElementById('stw-bar'); if (old) old.remove();
     var bar = h('div', 'stw-bar'); bar.id = 'stw-bar';
     bar.appendChild(h('span', null, 'Signed in as ' + U.email));
@@ -344,6 +360,7 @@
     var pv = h('a', 'stw-link', 'Privacy'); pv.href = 'privacy.html'; pv.target = '_blank'; pv.rel = 'noopener'; pv.id = 'stw-privacy-bar'; pv.style.textDecoration = 'none'; bar.appendChild(pv);
     bar.appendChild(btn('Sign out', 'stw-link', 'stw-signout', signOut));
     document.body.appendChild(bar);
+    personalButtons(bar, owner);
   }
   function hideGate() { if (gate) { gate.remove(); gate = null; } }
 
@@ -1001,6 +1018,8 @@ window.Complaint = (function () {
   function today() { var d = new Date(); return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2); }
   function addDays(ds, n) { var d = new Date(ds + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); }
   function fmtDate(s) { if (!s) return '—'; var p = String(s).split('-'); if (p.length !== 3) return s; var m = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']; return m[+p[1] - 1] + ' ' + (+p[2]) + ', ' + p[0]; }
+  /* whole years between a yyyy-mm-dd birth date and today; null if not a sensible date */
+  function ageFromDob(v) { var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v || ''); if (!m) return null; var t = new Date(), a = t.getFullYear() - +m[1]; if (t.getMonth() + 1 < +m[2] || (t.getMonth() + 1 === +m[2] && t.getDate() < +m[3])) a--; return a >= 0 && a < 120 ? a : null; }
   function localDay(ts) { var d = new Date(ts); return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2); }
   function newId() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
   function sgn(d) { return (d > 0 ? '+' : (d < 0 ? '−' : '')) + fmt(Math.abs(d)); }
@@ -6315,7 +6334,7 @@ window.Complaint = (function () {
     dl.addEventListener('click', function () { var c = JSON.parse(JSON.stringify(S.athletes[uid] || doc)); if (S.pf) c.friends = S.pf; window.STWeb.download('safetrain-my-data-' + localDay(Date.now()) + '.json', c); toast('Download started'); });
     w.appendChild(dl);
     var ds = el('details'); ds.id = 'dm-import'; ds.style.marginTop = '12px'; ds.appendChild(el('summary', null, 'Bring over my data from the Claude version'));
-    ds.appendChild(el('p', 'fine', 'In the Claude version open Settings, Privacy, Copy my data, and paste it here. Your workouts, tests, history and goals are added to this account. Nothing here is removed or replaced.'));
+    ds.appendChild(el('p', 'fine', 'Paste data copied from the Claude version (Settings, Privacy, Copy my data), or choose a file you downloaded with Download my data. Your workouts, tests, history and goals are added to this account. Nothing here is removed or replaced.'));
     var ta = el('textarea'); ta.id = 'dm-text'; ta.rows = 5; ta.setAttribute('aria-label', 'Paste your copied data'); ta.style.cssText = 'width:100%;font-family:monospace;font-size:12px;box-sizing:border-box';
     var go = el('button', 'small', 'Add this data'); go.type = 'button'; go.id = 'dm-go'; var msg = el('p', 'fine'); msg.id = 'dm-msg'; if (S.dmMsg) { msg.textContent = S.dmMsg; ds.open = true; }
     go.addEventListener('click', function () {
@@ -6328,7 +6347,10 @@ window.Complaint = (function () {
       S.dmMsg = parts.length ? 'Added ' + parts.join(', ') + '.' : 'Nothing new to add: it was already here.'; msg.textContent = S.dmMsg;
       render();
     });
-    ds.appendChild(ta); ds.appendChild(go); ds.appendChild(msg); w.appendChild(ds);
+    var fi = el('input'); fi.type = 'file'; fi.accept = '.json,application/json,text/plain'; fi.id = 'dm-file'; fi.setAttribute('aria-label', 'Or choose a downloaded SafeTrain data file');
+    fi.addEventListener('change', function () { var fl = fi.files && fi.files[0]; if (!fl) return; var rd = new FileReader(); rd.onload = function () { ta.value = String(rd.result || ''); S.dmMsg = ''; msg.textContent = 'File loaded. Tap Add this data.'; }; rd.readAsText(fl); });
+    var fw = el('p', 'fine', 'Or choose a downloaded file: '); fw.appendChild(fi);
+    ds.appendChild(ta); ds.appendChild(fw); ds.appendChild(go); ds.appendChild(msg); w.appendChild(ds);
     return w;
   }
 
@@ -6478,7 +6500,10 @@ window.Complaint = (function () {
       
       var f = el('form'); f.noValidate = true; f.style.cssText = 'display:grid;gap:12px;margin-top:12px';
       var lab = inp('j-label', 'text', 'Name, nickname or ID'); f.appendChild(field('Name or ID', lab, 'j-label'));
-      var gr = sel('j-group', [['youth', 'Student or youth athlete'], ['adult', 'Adult']]); f.appendChild(field('Group (picks which reference values are shown)', gr, 'j-group'));
+      /* date of birth on a calendar; the age group, the 13-or-older check and the parent step follow from it */
+      var dob = inp('j-dob', 'date', ''); dob.max = today(); dob.min = '1900-01-01'; dob.autocomplete = 'bday'; f.appendChild(field('Date of birth', dob, 'j-dob'));
+      var dobNote = el('p', 'fine'); dobNote.id = 'j-dob-note'; f.appendChild(dobNote);
+      var gr = sel('j-group', [['youth', 'Student or youth athlete'], ['adult', 'Adult']]); var grf = field('Group (picks which reference values are shown)', gr, 'j-group'); grf.hidden = true; f.appendChild(grf);
       var PUR = [['team', 'I am on a team', 'Coaches and athletic trainers can see your test results and injury history. ' + policyText()], ['solo', 'I train on my own', 'Nobody on a coaching or medical staff sees your record. If you join a team later, you will be asked first. This page cannot technically stop someone with edit access to its stored data from reading it.']];
       var pf0 = el('div'); pf0.style.cssText = 'display:grid;gap:8px'; pf0.appendChild(el('b', null, 'What are you here for?')); var pr0 = [];
       PUR.forEach(function (o) { var l = el('label', 'check'), r = el('input'); r.type = 'radio'; r.name = 'j-purpose'; r.value = o[0]; pr0.push(r); l.appendChild(r); l.appendChild(document.createTextNode(o[1])); pf0.appendChild(l); });
@@ -6489,7 +6514,14 @@ window.Complaint = (function () {
       function syncP() { var v = (pr0.filter(function (r) { return r.checked; })[0] || {}).value, o = PUR.filter(function (x) { return x[0] === v; })[0]; ex.textContent = o ? o[2] : ''; cl.hidden = !(v && v !== 'solo');
         var jk2 = v === 'team' ? 'team' : v === 'rehab' ? 'pt' : ''; if (jk2 && jcAsk(jk2)) { if (!jfS || jfS.kind !== jk2) { jw.textContent = ''; jfS = jcCodeField(jk2); jfS.kind = jk2; jw.appendChild(jfS.node); } } else { jw.textContent = ''; jfS = null; } }
       pr0.forEach(function (r) { r.addEventListener('change', syncP); });
-      var al = el('label', 'check'), ac = el('input'); ac.type = 'checkbox'; ac.id = 'j-13'; al.appendChild(ac); al.appendChild(document.createTextNode('I am 13 or older.')); f.appendChild(al);
+      var al = el('label', 'check'), ac = el('input'); ac.type = 'checkbox'; ac.id = 'j-13'; al.appendChild(ac); al.appendChild(document.createTextNode('I am 13 or older.')); al.hidden = true; f.appendChild(al);
+      function syncDob() {
+        var a = ageFromDob(dob.value);
+        if (a === null) { dobNote.textContent = ''; ac.checked = false; return; }
+        ac.checked = a >= 13; gr.value = a < 18 ? 'youth' : 'adult'; gr.dispatchEvent(new Event('change'));
+        dobNote.textContent = a < 13 ? 'SafeTrain is for people 13 and older.' : a < 18 ? 'Age ' + a + '. Because you are under 18, a parent or guardian needs to say yes before your record unlocks.' : 'Age ' + a + '.';
+      }
+      dob.addEventListener('change', syncDob); dob.addEventListener('input', syncDob);
       var pfw = parentFields(); f.appendChild(pfw.node);
       function syncG() { pfw.node.hidden = gr.value !== 'youth'; } gr.addEventListener('change', syncG); syncG();
       f.appendChild(termsBlock());
@@ -6503,14 +6535,15 @@ window.Complaint = (function () {
         var pv = (pr0.filter(function (r) { return r.checked; })[0] || {}).value;
         if (!lab.value.trim()) { er.textContent = 'Enter a name or ID.'; return; }
         if (!pv) { er.textContent = 'Pick what you are here for.'; return; }
+        if (ageFromDob(dob.value) === null) { er.textContent = 'Enter your date of birth.'; return; }
         if (!ac.checked) { er.textContent = 'This page is for people 13 and older.'; return; }
         if (gr.value === 'youth') { var pbad = pfw.check(); if (pbad) { er.textContent = pbad; return; } }
         if (!tc.checked) { er.textContent = 'Please agree to the terms and conditions to continue.'; return; }
         if (!hk.box.checked) { er.textContent = 'Please agree to the use of your health information to continue.'; return; }
         if (pv !== 'solo' && !cc.checked) { er.textContent = 'Please confirm to continue.'; return; }
         if (jfS && !f.__jcOk) { jcCheck(jfS.kind, jfS.input.value).then(function (m) { if (m) { er.textContent = m; return; } f.__jcOk = true; f.dispatchEvent(new Event('submit', { cancelable: true })); }); return; }
-        f.__jcOk = false; var pro = {}; PROFILE.forEach(function (d) { pro[d.k] = ''; }); pro.mode = pv; pro.updated = '';
-        S.athletes[uid] = { label: lab.value.trim(), group: gr.value, consentAt: today(), consent: consentRec(gr.value === 'youth' ? false : null), parent: gr.value === 'youth' ? pfw.make() : null, joined: pv === 'solo' ? '' : today(), profile: pro, tests: [], history: [], complaints: [], goals: [] };
+        f.__jcOk = false; var pro = {}; PROFILE.forEach(function (d) { pro[d.k] = ''; }); pro.mode = pv; pro.updated = ''; var age0 = ageFromDob(dob.value); if (age0 !== null && PROFILE.some(function (d) { return d.k === 'age'; })) pro.age = String(age0);
+        S.athletes[uid] = { label: lab.value.trim(), dob: dob.value, group: gr.value, consentAt: today(), consent: consentRec(gr.value === 'youth' ? false : null), parent: gr.value === 'youth' ? pfw.make() : null, joined: pv === 'solo' ? '' : today(), profile: pro, tests: [], history: [], complaints: [], goals: [] };
         S.wiz = { i: 0 }; S.page = 'home'; saveDoc(uid); render();
       });
       p.appendChild(f); box.appendChild(p); return;
