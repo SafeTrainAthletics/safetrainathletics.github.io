@@ -14,6 +14,8 @@
   'use strict';
   var CFG = window.ST_FIREBASE_CONFIG;
   var ADMIN_EMAIL = 'safetrainathletics@gmail.com';
+  /* BETA ONLY: admin can open any team to fix problems. Set false at full launch, together with adminSeesTeams() in firestore.rules. */
+  var ADMIN_SEES_TEAMS = true;
   var TEAM_ROOTS = { athletes: 1, threads: 1, staffmsgs: 1, staff: 1, teamgoals: 1, config: 1, staffreq: 1, approved: 1, betainv: 1 };
   var SOLO = 'solo';
   if (!CFG || !window.firebase) { console.error('SafeTrain: Firebase not loaded'); return; }
@@ -148,7 +150,10 @@
   function btn(text, cls, id, fn) { var b = h('button', cls || 'stw-go', text); b.type = 'button'; if (id) b.id = id; if (fn) b.addEventListener('click', fn); return b; }
   function input(type, id, ph, ac) { var i = h('input'); i.type = type; i.id = id; i.placeholder = ph; i.setAttribute('aria-label', ph); if (ac) i.autocomplete = ac; return i; }
   function errLine(id) { var e = h('p', 'stw-err'); e.id = id || 'stw-err'; e.setAttribute('role', 'alert'); return e; }
-  function legal(c) { c.appendChild(h('p', 'stw-fine', 'Beta version. SafeTrain does not diagnose injuries. Questions or feedback: github.com/SafeTrainAthletics/safetrain-beta')); }
+  function legal(c) {
+    var p = h('p', 'stw-fine', 'Beta version. SafeTrain does not diagnose injuries. '); var l = h('a', null, 'Privacy policy'); l.href = 'privacy.html'; l.target = '_blank'; l.rel = 'noopener'; l.id = 'stw-privacy';
+    p.appendChild(l); p.appendChild(document.createTextNode(' · Help and feedback: github.com/SafeTrainAthletics/safetrain-beta')); c.appendChild(p);
+  }
 
   function showSignIn() {
     var c = card(mode === 'up' ? 'Create your account' : mode === 'reset' ? 'Reset your password' : 'Sign in',
@@ -210,7 +215,7 @@
   function enterTeam2(tid, name) {
     TID = tid; ACC.teams = ACC.teams || {}; ACC.teams[tid] = name || ACC.teams[tid] || 'Team'; ACC.current = tid;
     return saveAcc().catch(function () {}).then(function () { return teamDoc(tid).catch(function () { return null; }); }).then(function (t) {
-      var owner = ADMIN || !!(t && t.owner === U.uid);
+      var owner = tid !== SOLO && (ADMIN || !!(t && t.owner === U.uid)); /* nobody owns the solo space, not even admin */
       hideGate(); accountBar(t ? (t.solo ? 'On my own' : t.name) : ACC.teams[tid]);
       window.STWeb.team = { id: tid, name: t ? t.name : ACC.teams[tid], solo: tid === SOLO, owner: owner };
       window.STWeb.joined = true;
@@ -294,11 +299,11 @@
         fs.collection('teams').get().then(function (q) {
           al.textContent = '';
           if (!q.docs.length) { al.appendChild(h('p', 'stw-fine', 'No teams yet.')); return; }
-          q.docs.forEach(function (d) { var t = d.data() || {}; var b = btn((t.solo ? 'On my own (solo lifters)' : t.name || d.id) + (t.ownerEmail ? ' · ' + t.ownerEmail : ''), 'stw-item', 'stw-admin-' + d.id, function () { enterTeam(d.id, t.solo ? 'On my own' : t.name); }); al.appendChild(b); });
+          q.docs.filter(function (d) { return d.id !== SOLO; }).forEach(function (d) { var t = d.data() || {}; var b = btn((t.solo ? 'On my own (solo lifters)' : t.name || d.id) + (t.ownerEmail ? ' · ' + t.ownerEmail : ''), 'stw-item', 'stw-admin-' + d.id, function () { enterTeam(d.id, t.solo ? 'On my own' : t.name); }); al.appendChild(b); });
         }, function (e) { al.textContent = ''; al.appendChild(h('p', 'stw-err', niceErr(e))); });
       });
     }
-    if (!ADMIN && (U.email || '').toLowerCase() === ADMIN_EMAIL) {
+    if (ADMIN_SEES_TEAMS && !ADMIN && (U.email || '').toLowerCase() === ADMIN_EMAIL) {
       var vbox = h('div', 'stw-verifybox'); vbox.id = 'stw-verifybox';
       vbox.appendChild(h('p', 'stw-sub', 'This is the SafeTrain admin account, but its email isn\'t verified yet, so admin powers are off.'));
       var vs = h('p', 'stw-ok'); vs.id = 'stw-verify-msg';
@@ -308,7 +313,7 @@
     }
     var out = h('div', 'stw-alt'); out.appendChild(h('span', 'stw-fine', 'Signed in as ' + (U.email || ''))); out.appendChild(btn('Sign out', 'stw-link', 'stw-signout-pick', signOut)); c.appendChild(out);
     function open(tid) {
-      if (ADMIN) { enterTeam(tid); return; }
+      if (ADMIN && tid !== SOLO) { enterTeam(tid); return; }
       isMember(tid).then(function (ok) {
         if (ok) enterTeam(tid);
         else { delete ACC.teams[tid]; if (ACC.current === tid) ACC.current = null; saveAcc().catch(function () {}); showTeamPicker('You\'re no longer on that team. Join again with a new code, or pick another team.'); }
@@ -322,11 +327,12 @@
     bar.appendChild(h('span', null, 'Signed in as ' + U.email));
     if (teamName) { var tb = h('span', 'stw-teamname', teamName); tb.id = 'stw-team'; bar.appendChild(tb); }
     if (ADMIN) { var b = h('span', 'stw-admin', 'Admin'); b.id = 'stw-admin'; b.title = 'SafeTrain admin: above every team. Sees everything except people\'s private data.'; bar.appendChild(b); }
-    else if ((U.email || '').toLowerCase() === ADMIN_EMAIL && !U.emailVerified) {
+    else if (ADMIN_SEES_TEAMS && (U.email || '').toLowerCase() === ADMIN_EMAIL && !U.emailVerified) {
       var vb = btn('Verify email to unlock admin', 'stw-link', 'stw-verify', function () { U.sendEmailVerification().then(function () { vb.textContent = 'Link sent. Open it, then reload this page.'; vb.disabled = true; }, function (e) { vb.textContent = niceErr(e); }); });
       bar.appendChild(vb);
     }
     bar.appendChild(btn('Switch team', 'stw-link', 'stw-switch', function () { ACC.current = null; saveAcc().catch(function () {}).then(function () { try { localStorage.removeItem('ct.role'); } catch (e) {} location.reload(); }); }));
+    var pv = h('a', 'stw-link', 'Privacy'); pv.href = 'privacy.html'; pv.target = '_blank'; pv.rel = 'noopener'; pv.id = 'stw-privacy-bar'; pv.style.textDecoration = 'none'; bar.appendChild(pv);
     bar.appendChild(btn('Sign out', 'stw-link', 'stw-signout', signOut));
     document.body.appendChild(bar);
   }
@@ -339,7 +345,7 @@
     '.stw-card form{display:flex;flex-direction:column;gap:10px;margin-top:4px}.stw-card input{font:inherit;font-size:16px;padding:12px 14px;border-radius:10px;border:1px solid var(--line);background:var(--surface-2);color:var(--ink)}' +
     '.stw-go{font:inherit;font-weight:700;font-size:16px;padding:12px;border:0;border-radius:10px;background:var(--accent);color:var(--accent-ink);cursor:pointer}.stw-go:disabled{opacity:.6}' +
     '.stw-err{margin:0;color:var(--flag);min-height:1em;font-size:14px}.stw-ok{margin:0;color:var(--ok);font-size:14px}.stw-alt{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}' +
-    '.stw-link{font:inherit;background:none;border:0;color:var(--accent);cursor:pointer;padding:6px 0;font-weight:600;text-align:left}.stw-link:disabled{color:var(--muted)}.stw-fine{margin:0;color:var(--muted);font-size:12px;line-height:1.4}' +
+    '.stw-fine a{color:var(--accent)}.stw-link{font:inherit;background:none;border:0;color:var(--accent);cursor:pointer;padding:6px 0;font-weight:600;text-align:left}.stw-link:disabled{color:var(--muted)}.stw-fine{margin:0;color:var(--muted);font-size:12px;line-height:1.4}' +
     '.stw-list{display:flex;flex-direction:column;gap:6px}.stw-item{font:inherit;text-align:left;padding:12px 14px;border-radius:10px;border:1px solid var(--line);background:var(--surface-2);color:var(--ink);cursor:pointer;font-weight:600}' +
     '.stw-more{border-top:1px solid var(--line);padding-top:10px}.stw-more summary{cursor:pointer;font-weight:600;color:var(--accent);padding:4px 0}' +
     '.stw-seg{display:flex;gap:8px;flex-wrap:wrap}.stw-chip{font:inherit;padding:8px 14px;border-radius:99px;border:1px solid var(--line);background:var(--surface-2);color:var(--ink);cursor:pointer}.stw-chip.on{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:700}' +
@@ -361,13 +367,14 @@
     setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
   }
   /* admin: a full copy of every team and the shared lists (not people's private data, which only they can read) */
+  /* the solo space is private even from admin, so it is skipped */
   var TEAM_SUBS = ['members', 'athletes', 'threads', 'staffmsgs', 'staff', 'teamgoals', 'config', 'staffreq', 'approved', 'betainv'];
   function readColl(path) { return fs.collection(path).get().then(function (q) { return Promise.all(q.docs.map(function (d) { var raw = d.data(); return (raw && (raw._j || raw._z) ? decA(raw) : Promise.resolve(raw)).then(function (v) { return [d.id, v]; }); })); }).then(function (rows) { var o = {}; rows.forEach(function (r) { o[r[0]] = r[1]; }); return o; }, function (e) { return { _error: (e && e.code) || 'error' }; }); }
   function backupAll(status) {
     var out = { app: 'SafeTrain Athletics', made: new Date().toISOString(), by: U.email, teams: {}, shared: {} };
     return fs.collection('teams').get().then(function (q) {
       var i = 0;
-      return q.docs.reduce(function (p, d) {
+      return q.docs.filter(function (d) { return d.id !== SOLO; }).reduce(function (p, d) {
         return p.then(function () {
           status('Copying team ' + (++i) + ' of ' + q.docs.length + '…');
           var t = { info: d.data() };
@@ -375,7 +382,7 @@
         });
       }, Promise.resolve());
     }).then(function () {
-      return ['board', 'prboard', 'exsubmit', 'exresearch', 'accounts'].reduce(function (p, c) { return p.then(function () { return readColl(c).then(function (o) { out.shared[c] = o; }); }); }, Promise.resolve());
+      return ['board', 'prboard', 'exsubmit', 'exresearch'].reduce(function (p, c) { return p.then(function () { return readColl(c).then(function (o) { out.shared[c] = o; }); }); }, Promise.resolve());
     }).then(function () {
       var n = 0; Object.keys(out.teams).forEach(function (k) { n += Object.keys(out.teams[k].athletes || {}).length; });
       download('safetrain-backup-' + new Date().toISOString().slice(0, 10) + '.json', out);
@@ -391,18 +398,18 @@
     (u.emailVerified ? Promise.resolve() : u.reload().catch(function () {})).then(function () { start(u); });
   });
   function start(u) {
-    ADMIN = (u.email || '').toLowerCase() === ADMIN_EMAIL && !!u.emailVerified;
+    ADMIN = ADMIN_SEES_TEAMS && (u.email || '').toLowerCase() === ADMIN_EMAIL && !!u.emailVerified;
     var tok = ADMIN ? u.getIdToken(true).catch(function () {}) : Promise.resolve();
-    tok.then(loadAcc).then(ensureSolo).then(function () {
+    tok.then(loadAcc).then(function () {
       whenBody(function () {
         var cur = ACC.current;
         if (!cur) { showTeamPicker(); return; }
-        (ADMIN ? Promise.resolve(true) : isMember(cur)).then(function (ok) { if (ok) enterTeam(cur); else { delete ACC.teams[cur]; ACC.current = null; saveAcc().catch(function () {}); showTeamPicker('You\'re no longer on that team.'); } });
+        ((ADMIN && cur !== SOLO) ? Promise.resolve(true) : isMember(cur)).then(function (ok) { if (ok) enterTeam(cur); else { delete ACC.teams[cur]; ACC.current = null; saveAcc().catch(function () {}); showTeamPicker('You\'re no longer on that team.'); } });
       });
     });
   }
 
-  window.STWeb = { url: location.origin + location.pathname, connect: function () { return connP; }, auth: auth, team: null, joined: false, download: download };
+  window.STWeb = { adminSeesTeams: ADMIN_SEES_TEAMS, url: location.origin + location.pathname, connect: function () { return connP; }, auth: auth, team: null, joined: false, download: download };
   whenBody(function () { if (!navigator.onLine) netNote(); });
 })();
 </script></head><body><title>SafeTrain Athletics</title>
@@ -1245,7 +1252,7 @@ window.Complaint = (function () {
     var revs = (Array.isArray(d.asymRev) ? d.asymRev : []).slice().reverse();
     if (!items.length && !revs.length) return null;
     var p = el('section', 'panel'); p.id = 'asym-review'; p.appendChild(el('h2', null, 'Left and right gaps: review'));
-    p.appendChild(el('p', 'fine', 'Record what an athletic trainer or physical therapist found. "Cleared" hides the gap until a newer test shows a bigger one. "Not cleared" keeps it showing, with your note. Neither is a diagnosis.'));
+    p.appendChild(el('p', 'fine', 'Record what an athletic trainer found. "Cleared" hides the gap until a newer test shows a bigger one. "Not cleared" keeps it showing, with your note. Neither is a diagnosis.'));
     function save(it, outcome, note, retest) {
       var rt = /^\d{4}-\d{2}-\d{2}$/.test(retest || '') && retest >= today() ? retest : '';
       var rec = { retest: rt, id: Date.now(), test: it.key, label: it.label, testDate: it.date, testId: it.id, gap: Math.round(it.at.gap * 10) / 10, gu: it.at.gu, outcome: outcome, note: String(note || '').trim().slice(0, 300), by: S.role, date: today(), ts: Date.now() };
@@ -1262,7 +1269,7 @@ window.Complaint = (function () {
         var c2 = el('button', 'ghost', 'Checked out, not cleared'); c2.type = 'button'; c2.id = 'gap-seen-' + i; c2.addEventListener('click', function () { save(it, 'seen', nt.value, dtI.value); });
         row.appendChild(c1); row.appendChild(c2); w.appendChild(row);
         if (it.at.seen) { var up = el('button', 'ghost small', 'Update the test again date'); up.type = 'button'; up.id = 'gap-upd-' + i; up.addEventListener('click', function () { save(it, 'seen', it.at.seen.note, dtI.value); }); w.appendChild(up); }
-      } else w.appendChild(el('p', 'fine', 'An athletic trainer or physical therapist records the check.'));
+      } else w.appendChild(el('p', 'fine', 'An athletic trainer records the check.'));
       p.appendChild(w);
     });
     if (revs.length) {
@@ -1489,7 +1496,12 @@ window.Complaint = (function () {
      count: do a test N times in the week. target: the week's latest result meets a standard.
      custom: any goal staff or athletes describe in their own words, checked off by the athlete (N times a week).
      by: coach, at (set for someone), or self. A standard is a target, not a medical cutoff. */
-  function mondayOf(ds) { var d = new Date(ds + 'T00:00:00Z'), k = (d.getUTCDay() + 6) % 7; d.setUTCDate(d.getUTCDate() - k); return d.toISOString().slice(0, 10); }
+  /* weeks run Sunday to Saturday (V128). The name is kept from when weeks started on Monday; any stored week key, old (Monday) or new (Sunday), maps to its week with mondayOf(key).
+     Day-of-week choices stay stored as 0 = Monday ... 6 = Sunday; SUN_ORDER lists them Sunday first for display. */
+  function mondayOf(ds) { var d = new Date(ds + 'T00:00:00Z'), k = d.getUTCDay(); d.setUTCDate(d.getUTCDate() - k); return d.toISOString().slice(0, 10); }
+  function wkOff(monIdx) { return (monIdx + 1) % 7; } /* days from Sunday for a Monday-based day index */
+  var SUN_ORDER = [6, 0, 1, 2, 3, 4, 5];
+  function sunSort(a) { return a.slice().sort(function (x, y) { return wkOff(x) - wkOff(y); }); }
   var BYTXT = { coach: 'Set by coach', at: 'Set by athletic trainer', self: 'Your own goal' };
   function testName(g) { return g.test === 'any' ? 'any test' : (LIB[g.test] ? LIB[g.test].label : (g.label || g.test)); }
   function testUnit(g) { return LIB[g.test] ? LIB[g.test].unit : (g.unit || ''); }
@@ -1498,7 +1510,7 @@ window.Complaint = (function () {
   function windowText(g) {
     var out = [];
     if (g.start && g.end) out.push(fmtDate(g.start) + ' to ' + fmtDate(g.end)); else if (g.start) out.push('from ' + fmtDate(g.start)); else if (g.end) out.push('due by ' + fmtDate(g.end));
-    if (g.days && g.days.length && g.days.length < 7) out.push(g.days.slice().sort().map(function (d) { return DAYN[d]; }).join(', '));
+    if (g.days && g.days.length && g.days.length < 7) out.push(sunSort(g.days).map(function (d) { return DAYN[d]; }).join(', '));
     if (g.slot && g.slot.from && g.slot.to) out.push(fmtHM(g.slot.from) + ' to ' + fmtHM(g.slot.to));
     return out.length ? ' \u00b7 ' + out.join(' \u00b7 ') : '';
   }
@@ -1513,7 +1525,7 @@ window.Complaint = (function () {
   }
   function checksIn(doc, g, wk) { return ((doc.checks || {})[g.id] || []).filter(function (d) { return mondayOf(d) === wk && inWindow(g, d); }); }
   function goalWeek(doc, g, wk) {
-    if (g.recurring === false && g.week && wk !== g.week) return { met: false, part: false, text: 'n/a', n: 0, na: true };
+    if (g.recurring === false && g.week && wk !== mondayOf(g.week)) return { met: false, part: false, text: 'n/a', n: 0, na: true };
     var wkEnd = addDays(wk, 6);
     if (g.start && wkEnd < g.start) return { met: false, part: false, text: 'starts ' + fmtDate(g.start), n: 0, na: true };
     if (g.end && wk > g.end) return { met: false, part: false, text: 'ended ' + fmtDate(g.end), n: 0, na: true };
@@ -1708,7 +1720,7 @@ window.Complaint = (function () {
     var gst = inp('gf-start', 'date'), gen = inp('gf-end', 'date'); var wrow = el('div'); wrow.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px';
     wrow.appendChild(field('Starts (optional)', gst, 'gf-start')); wrow.appendChild(field('Due by (optional)', gen, 'gf-end')); form.appendChild(wrow);
     var drow = el('div'); drow.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px 12px'; var dchk = [];
-    DAYN.forEach(function (n, i) { var l = el('label', 'check'), c = el('input'); c.type = 'checkbox'; c.id = 'gf-day-' + i; dchk.push(c); l.appendChild(c); l.appendChild(document.createTextNode(n)); drow.appendChild(l); });
+    SUN_ORDER.forEach(function (i) { var n = DAYN[i]; var l = el('label', 'check'), c = el('input'); c.type = 'checkbox'; c.id = 'gf-day-' + i; dchk[i] = c; l.appendChild(c); l.appendChild(document.createTextNode(n)); drow.appendChild(l); });
     form.appendChild(field('Days to do it (optional, leave blank for any day)', drow, 'gf-day-0'));
     var tf1 = inp('gf-slot-from', 'time'), tf2 = inp('gf-slot-to', 'time'); var trow = el('div'); trow.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px';
     trow.appendChild(field('Time slot from (optional)', tf1, 'gf-slot-from')); trow.appendChild(field('to', tf2, 'gf-slot-to')); form.appendChild(trow);
@@ -2282,7 +2294,7 @@ window.Complaint = (function () {
         var a = el('button', null, 'Send workout'); a.type = 'button'; a.id = 'aw-ok-' + r.id; a.addEventListener('click', function () { decide('sent'); });
         var b = el('button', 'ghost', 'Cannot send one'); b.type = 'button'; b.id = 'aw-no-' + r.id; b.addEventListener('click', function () { decide('declined'); });
         row.appendChild(a); row.appendChild(b); w.appendChild(row);
-      } else w.appendChild(el('p', 'fine', 'A coach, athletic trainer or physical therapist answers this.'));
+      } else w.appendChild(el('p', 'fine', 'A coach or athletic trainer answers this.'));
       p.appendChild(w);
     });
     return p;
@@ -2689,7 +2701,7 @@ window.Complaint = (function () {
     { k: 'experience', label: 'Training experience', type: 'select', opts: [['', 'Not set'], ['new', 'New (under 6 months)'], ['some', 'Some (6 months to 2 years)'], ['exp', 'Experienced (over 2 years)']], why: 'Helps an athletic trainer judge how quickly changes in your results might be expected.', who: 'at' },
     { k: 'activity', label: 'Usual activity per week', type: 'select', opts: [['', 'Not set'], ['low', 'Little or none'], ['mid', 'A few days'], ['high', 'Most days']], why: 'Context only. Tells a reader what your normal week looks like.', who: 'at' },
     { k: 'sport', label: 'Sport and position (optional)', type: 'text', why: 'Lets coaches and athletic trainers group results by sport or position.', who: 'staff' },
-    { k: 'mode', label: 'Training', type: 'select', opts: [['', 'Not set'], ['team', 'With a team'], ['solo', 'On my own'], ['rehab', 'In a rehab program with a physical therapist or athletic trainer']], why: 'Decides which screens you see and who can see your record. Nobody on staff sees your record if you train on your own.', who: 'staff' },
+    { k: 'mode', label: 'Training', type: 'select', opts: [['', 'Not set'], ['team', 'With a team'], ['solo', 'On my own']], why: 'Decides which screens you see and who can see your record. Nobody on staff sees your record if you train on your own.', who: 'staff' },
     { k: 'program', label: 'Name of your physical therapist or program (optional)', type: 'text', why: 'So the right clinician can find you.', who: 'at', showIf: function (pr) { return pr.mode === 'rehab'; } },
     { k: 'stage', label: 'Season stage (optional)', type: 'select', opts: [['', 'Not set'], ['off', 'Off-season'], ['pre', 'Pre-season'], ['in', 'In-season'], ['post', 'Post-season']], why: 'Context for a reader. The app does not change any advice by season stage.', who: 'staff', solo: true },
     { k: 'where', label: 'Where you train (optional)', type: 'gym', why: 'Only so a goal you pick can fit where you train.', who: 'at', solo: true },
@@ -2713,7 +2725,7 @@ window.Complaint = (function () {
 
   function daysControl(id) {
     var w = el('div'); w.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px 12px'; w.id = id + '-days'; var cs = [];
-    DAYN.forEach(function (n, i) { var l = el('label', 'check'), c = el('input'); c.type = 'checkbox'; c.id = id + (i === 0 ? '' : '-d' + i); c.value = n; cs.push(c); l.appendChild(c); l.appendChild(document.createTextNode(n)); w.appendChild(l); });
+    SUN_ORDER.forEach(function (i) { var n = DAYN[i]; var l = el('label', 'check'), c = el('input'); c.type = 'checkbox'; c.id = id + (i === 0 ? '' : '-d' + i); c.value = n; cs.push(c); l.appendChild(c); l.appendChild(document.createTextNode(n)); w.appendChild(l); });
     Object.defineProperty(w, 'value', { get: function () { return cs.filter(function (c) { return c.checked; }).map(function (c) { return c.value; }).join(', '); }, set: function (v) { var s = String(v || ''); cs.forEach(function (c) { c.checked = new RegExp('\\b' + c.value + '\\b', 'i').test(s); }); } });
     return w;
   }
@@ -2729,7 +2741,7 @@ window.Complaint = (function () {
   function profileOf(doc) { return doc.profile || {}; }
 
   /* who can see the record: on a team, on my own, or in a rehab program. Its own panel so joining or leaving is easy to find. */
-  var TJ_MODES = [['team', 'On a team'], ['solo', 'On my own'], ['rehab', 'In a rehab program with a physical therapist or athletic trainer']];
+  var TJ_MODES = [['team', 'On a team'], ['solo', 'On my own']]; /* rehab programs (physical therapy) are set aside for now */
   function teamJoinPanel(doc, uid) {
     var pr = profileOf(doc), cur = pr.mode || 'team', p = el('section', 'panel'); p.id = 'tj-panel'; p.appendChild(el('h2', null, 'Team or program'));
     var now = cur === 'solo' ? 'You train on your own. Nobody on a coaching or medical staff can see your record.' : cur === 'rehab' ? 'You are in a rehab program' + (pr.program ? ' (' + pr.program + ')' : '') + '. Your physical therapist and the program\'s athletic trainers can see your record. Coaches cannot.' : 'You are on the team' + ((S.settings.teamName || '').trim() ? ' ' + S.settings.teamName.trim() : '') + '. Your coaches and athletic trainers can see your record.';
@@ -2917,7 +2929,7 @@ window.Complaint = (function () {
   function hydrBlock(doc, uid, day) {
     var u = hyUnit(doc), h = hyDay(doc, day), p = el('div'); p.id = 'hy-block'; p.style.cssText = 'margin-top:14px;border-top:1px solid var(--line);padding-top:12px';
     p.appendChild(el('h3', null, 'Water and drinks (optional)'));
-    p.appendChild(el('p', 'fine', profileOf(doc).mode === 'solo' ? 'Only you see this.' : 'Only athletic trainers and physical therapists see this.'));
+    p.appendChild(el('p', 'fine', profileOf(doc).mode === 'solo' ? 'Only you see this.' : 'Only athletic trainers see this.'));
     var hm = document.createElement('details'); hm.id = 'hy-more'; hm.open = !!S.hyMore; hm.addEventListener('toggle', function () { S.hyMore = hm.open; }); hm.appendChild(el('summary', null, 'More drink options')); var hmB = el('div'); hmB.style.cssText = 'display:grid;gap:8px;margin-top:8px'; hm.appendChild(hmB);
     var us = sel('hy-unit', [['oz', 'Ounces (oz)'], ['ml', 'Milliliters (ml)']]); us.value = u;
     us.addEventListener('change', function () { doc.hydrUnit = us.value; saveDoc(uid, ['hydrUnit']); render(); });
@@ -3225,7 +3237,7 @@ window.Complaint = (function () {
   var RV_FEEL = [['1', 'Much easier than usual'], ['2', 'Easier'], ['3', 'About usual'], ['4', 'Harder'], ['5', 'Much harder than usual']];
   var RV_WEEK = [['great', 'Great'], ['good', 'Good'], ['mixed', 'Mixed'], ['rough', 'Rough']];
   var RV_LIFT = [['good', 'Felt good'], ['ok', 'Fine'], ['off', 'Felt off']], RV_EN = [['low', 'Low'], ['ok', 'Okay'], ['high', 'High']], RV_SORE = [['none', 'None'], ['some', 'Some'], ['lot', 'A lot']];
-  var RV_DAYS = [['0', 'Monday'], ['1', 'Tuesday'], ['2', 'Wednesday'], ['3', 'Thursday'], ['4', 'Friday'], ['5', 'Saturday'], ['6', 'Sunday']];
+  var RV_DAYS = [['6', 'Sunday'], ['0', 'Monday'], ['1', 'Tuesday'], ['2', 'Wednesday'], ['3', 'Thursday'], ['4', 'Friday'], ['5', 'Saturday']];
   function rvLab(list, k) { var f = list.filter(function (x) { return x[0] === String(k); })[0]; return f ? f[1] : ''; }
   function rvMode(doc) { return doc.reviewMode === 'off' || doc.reviewMode === 'weekly' ? doc.reviewMode : 'daily'; }
   function rvDay(doc) { var d = +doc.reviewDay; return d >= 0 && d <= 6 ? d : 6; }
@@ -3239,8 +3251,8 @@ window.Complaint = (function () {
       if (!rvNames(doc, day, day).length || list.some(function (r) { return r.kind === 'day' && r.date === day; })) return null;
       return rvSkipped(uid, 'day:' + day) ? null : { kind: 'day', date: day, from: day, to: day };
     }
-    var t = today(), mon = mondayOf(t), idx = Math.round((new Date(t + 'T00:00:00Z') - new Date(mon + 'T00:00:00Z')) / 86400000), wk = idx >= rvDay(doc) ? mon : addDays(mon, -7);
-    if (day !== t || !rvNames(doc, wk, addDays(wk, 6)).length || list.some(function (r) { return r.kind === 'week' && r.date === wk; })) return null;
+    var t = today(), mon = mondayOf(t), idx = Math.round((new Date(t + 'T00:00:00Z') - new Date(mon + 'T00:00:00Z')) / 86400000), wk = idx >= wkOff(rvDay(doc)) ? mon : addDays(mon, -7);
+    if (day !== t || !rvNames(doc, wk, addDays(wk, 6)).length || list.some(function (r) { return r.kind === 'week' && r.date && mondayOf(r.date) === wk; })) return null;
     return rvSkipped(uid, 'week:' + wk) ? null : { kind: 'week', date: wk, from: wk, to: addDays(wk, 6) };
   }
   function rvSeg(id, opts, cur, on) {
@@ -3254,7 +3266,7 @@ window.Complaint = (function () {
     var key = T.kind + ':' + T.date; if (!S.rv || S.rv.key !== key) S.rv = { key: key, lifts: {}, feel: '', week: '', energy: '', sore: '', best: '', worst: '', change: '', note: '' };
     var R = S.rv, names = rvNames(doc, T.from, T.to), solo = profileOf(doc).mode === 'solo', p = el('section', 'panel'); p.id = 'rv-card';
     p.appendChild(el('h2', null, T.kind === 'day' ? 'How did ' + (T.date === today() ? 'today’s' : 'that day’s') + ' lifting go?' : 'How did the week of ' + shortDay(T.date) + ' go?'));
-    p.appendChild(el('p', 'fine', 'Optional, a few taps. ' + (solo ? 'Only you see it.' : 'Your coach and athletic trainer see the lift ratings and notes. Only athletic trainers and physical therapists see energy and soreness.') + ' Not a score. Change how often this shows in Settings.'));
+    p.appendChild(el('p', 'fine', 'Optional, a few taps. ' + (solo ? 'Only you see it.' : 'Your coach and athletic trainer see the lift ratings and notes. Only athletic trainers see energy and soreness.') + ' Not a score. Change how often this shows in Settings.'));
     var f = el('div'); f.style.cssText = 'display:grid;gap:12px;margin-top:8px';
     if (T.kind === 'day') {
       f.appendChild(rvRow('Compared with a usual session, this one felt', rvSeg('rv-feel', RV_FEEL, R.feel, function (v) { R.feel = v; })));
@@ -3315,7 +3327,7 @@ window.Complaint = (function () {
   function reviewsStaff(d) {
     var list = rvList(d).slice().reverse(); if (!list.length) return null;
     var b = el('div'); b.id = 'rv-staff'; b.style.cssText = 'margin-top:12px'; b.appendChild(el('h3', null, 'Lift reviews'));
-    b.appendChild(el('p', 'fine', 'How the athlete said their lifts felt. Their own words and taps, not a score, and it does not change any flag.' + (clin() ? ' Energy and soreness are shown to athletic trainers and physical therapists only.' : '')));
+    b.appendChild(el('p', 'fine', 'How the athlete said their lifts felt. Their own words and taps, not a score, and it does not change any flag.' + (clin() ? ' Energy and soreness are shown to athletic trainers only.' : '')));
     list.slice(0, 10).forEach(function (r) { var q = el('div'); q.style.cssText = 'border-top:1px solid var(--line);padding:8px 0'; q.setAttribute('data-rv', r.id); q.appendChild(el('b', null, rvHead(r))); rvLines(r, clin()).forEach(function (ln) { q.appendChild(el('p', 'fine', ln)); }); b.appendChild(q); });
     return b;
   }
@@ -3331,13 +3343,13 @@ window.Complaint = (function () {
   function sportHoursPanel(doc, uid) {
     var age = profileOf(doc).age;
     if (!isYouth(doc) || typeof age !== 'number' || age < 5 || age > 17) return null;
-    var wk = mondayOf(today()), cur = (doc.sportHours || {})[wk], p = el('section', 'panel'); p.id = 'hours-panel';
+    var wk = mondayOf(today()), cur = (doc.sportHours || {})[wk]; if (cur === undefined) cur = (doc.sportHours || {})[addDays(wk, 1)]; var p = el('section', 'panel'); p.id = 'hours-panel';
     p.appendChild(el('h2', null, 'Sport hours this week (optional)'));
     p.appendChild(el('p', 'fine', 'A rough guess of practice, games and training this week. A published guideline for young athletes is no more than your age in hours a week (for you, ' + age + '), at least 2 days off a week, and a break after each season (NATA youth sport specialization statement).'));
     var opts = [['', 'Skip']]; for (var h = 0; h <= 30; h++) opts.push([String(h), h + (h === 1 ? ' hour' : ' hours')]); opts.push(['31', '31 hours or more']);
     var s0 = sel('sport-hours', opts); s0.value = cur === undefined || cur === null ? '' : String(cur);
     p.appendChild(field('About how many hours of organized sport this week?', s0, 'sport-hours'));
-    s0.addEventListener('change', function () { var o = Object.assign({}, doc.sportHours || {}); if (s0.value === '') delete o[wk]; else o[wk] = parseInt(s0.value, 10); doc.sportHours = o; saveDoc(uid, ['sportHours']); render(); });
+    s0.addEventListener('change', function () { var o = Object.assign({}, doc.sportHours || {}); delete o[addDays(wk, 1)]; if (s0.value === '') delete o[wk]; else o[wk] = parseInt(s0.value, 10); doc.sportHours = o; saveDoc(uid, ['sportHours']); render(); });
     if (typeof cur === 'number') p.appendChild(el('p', 'note', cur <= age ? 'That is within the guideline of up to ' + age + ' hours a week.' : 'That is above the guideline of up to ' + age + ' hours a week. A busy week happens. If most weeks look like this, think about adding rest days.'));
     return p;
   }
@@ -3866,94 +3878,146 @@ window.Complaint = (function () {
     front: [['sidedelt', 'ellipse', { cx: 34, cy: 62, rx: 8, ry: 12 }], ['chest', 'path', { d: 'M52 56 Q66 50 79 57 L79 88 Q65 95 51 82 Q48 68 52 56 Z' }], ['frontdelt', 'ellipse', { cx: 45, cy: 62, rx: 7, ry: 11 }], ['biceps', 'ellipse', { cx: 29, cy: 92, rx: 8, ry: 19 }], ['forearms', 'ellipse', { cx: 24, cy: 134, rx: 7, ry: 21 }], ['abs', 'rect', { x: 56, y: 96, width: 10, height: 52, rx: 5 }], ['abs', 'rect', { x: 68, y: 92, width: 24, height: 60, rx: 7, c: 1 }], ['hips', 'ellipse', { cx: 69, cy: 176, rx: 9, ry: 14 }], ['quads', 'ellipse', { cx: 58, cy: 214, rx: 15, ry: 41 }], ['calves', 'ellipse', { cx: 57, cy: 288, rx: 9, ry: 29 }]],
     back: [['upback', 'path', { d: 'M80 42 L64 48 L52 64 L66 82 L80 92 L94 82 L108 64 L96 48 Z', c: 1 }], ['reardelt', 'ellipse', { cx: 40, cy: 62, rx: 9, ry: 12 }], ['lats', 'path', { d: 'M53 72 L74 92 L72 128 L58 124 Q50 100 53 72 Z' }], ['triceps', 'ellipse', { cx: 29, cy: 92, rx: 8, ry: 19 }], ['forearms', 'ellipse', { cx: 24, cy: 134, rx: 7, ry: 21 }], ['lowback', 'rect', { x: 68, y: 118, width: 24, height: 36, rx: 9, c: 1 }], ['glutes', 'ellipse', { cx: 67, cy: 172, rx: 13, ry: 15 }], ['hams', 'ellipse', { cx: 59, cy: 218, rx: 14, ry: 38 }], ['calves', 'ellipse', { cx: 57, cy: 288, rx: 9, ry: 29 }]]
   };
-  /* ---- anatomical muscle map (V127) ----
-     Drawn on a 200 x 440 grid, figure's right side; the left side is a mirror image (x -> 200 - x).
-     Each entry: [app muscle key or '' for not tracked, outline path, optional fibre lines, 'c' if it sits on the midline and is not mirrored].
-     Muscle groups follow the app's 16 keys: e.g. the three deltoid heads are frontdelt / sidedelt / reardelt, rectus abdominis and the obliques are abs. */
-  var AN_BODY = {
-    front: 'M100 10 C88 10 80 20 80 34 C80 46 86 56 92 60 L91 68 C84 74 72 78 60 82 C50 85 44 92 42 104 C40 118 40 132 41 146 C40 160 38 172 36 184 C33 200 30 216 28 232 C26 244 24 254 22 262 C20 270 22 278 28 278 C33 278 34 270 35 262 C37 250 40 238 44 226 C48 212 51 196 53 182 C55 170 57 158 60 146 C62 160 64 176 66 190 C68 206 70 220 68 234 C64 256 62 284 64 312 C65 330 68 344 70 360 C72 380 74 398 76 412 C74 420 70 426 72 430 C78 433 88 432 92 428 C92 418 90 406 90 394 C90 376 92 356 92 338 C94 316 96 290 98 266 L100 256 Z',
-    back: 'M100 10 C88 10 80 20 80 34 C80 46 86 56 92 60 L91 68 C84 74 72 78 60 82 C50 85 44 92 42 104 C40 118 40 132 41 146 C40 160 38 172 36 184 C33 200 30 216 28 232 C26 244 24 254 22 262 C20 270 22 278 28 278 C33 278 34 270 35 262 C37 250 40 238 44 226 C48 212 51 196 53 182 C55 170 57 158 60 146 C62 160 64 176 66 190 C68 206 70 220 68 234 C64 256 62 284 64 312 C65 330 68 344 70 360 C72 380 74 398 76 412 C74 420 70 426 72 430 C78 433 88 432 92 428 C92 418 90 406 90 394 C90 376 92 356 92 338 C94 316 96 290 98 266 L100 256 Z'
-  };
+  /* ---- anatomical muscle map (V128) ----
+     200 x 440 grid. Shapes are drawn for the figure's right half (x < 100); the other half is a mirror image.
+     Entry: [key, outline, fibre lines]. key = one of the app's 16 muscle groups, '' = muscle not tracked (drawn, stays grey),
+     't' = tendon or fascia (drawn pale). Groups: the three deltoid heads are frontdelt / sidedelt / reardelt; trapezius,
+     rhomboids, levator scapulae, infraspinatus and teres are upback; brachialis counts with biceps; adductors, gracilis,
+     pectineus, sartorius, iliopsoas and TFL are hips. */
+  var AN_OUT = 'M100 8 C90 8 82 15 81 27 C80 34 81 40 83 45 C84 50 86 54 90 57 L91 64 C87 68 80 71 72 73 C64 75 56 77 51 82 C46 86 43 92 43 100 C42 110 40 120 40 128 C39 138 38.5 148 38.5 158 C38 168 36.5 178 35 188 C33 202 31 214 30 226 C27 230 24 236 23 244 C22 252 23 260 25 264 C27 266 29 264 29 260 C30 266 33 266 34 262 C35 256 34 250 34 246 C35 240 36 234 37 229 C40 216 44 204 47 192 C49 182 50 172 52 162 C53 154 55 146 57 138 C58 132 59 128 61 126 C62 136 63 148 65 160 C67 172 69 182 69 192 C69 204 67 214 66 224 C63 240 61 258 61 276 C61 292 63 306 66 318 C67 326 68 332 68 338 C67 350 66 362 68 374 C70 386 73 396 75 404 C74 410 72 416 72 422 C73 428 80 431 88 431 C92 431 94 428 93 424 C92 418 91 410 91 402 C91 392 93 380 94 368 C95 356 94 346 93 338 C93 330 94 322 95 312 C97 294 98 276 99 258 L100 246 Z';
+  var AN_BODY = { front: AN_OUT, back: AN_OUT };
   var AN_SH = {
     front: [
-      /* neck: sternocleidomastoid */
-      ['', 'M86 44 C88 54 92 66 96 78 L99 79 C97 66 93 54 89 43 Z', ['M88 47 L97 77']],
-      /* upper trapezius seen from the front */
-      ['upback', 'M91 66 C84 72 74 77 63 81 C70 82 80 81 88 79 C92 77 93 72 91 66 Z', ['M89 69 L68 80', 'M90 73 L76 80']],
+      /* neck: sternocleidomastoid, sternal and clavicular heads */
+      ['', 'M85 44 C88 52 92 62 97 74 L99 75 C96 62 92 50 88 42 Z', ['M87 46 L97 72']],
+      ['', 'M88 52 C88 60 89 68 90 74 L94 74 C92 66 90 58 88 52 Z'],
+      /* upper trapezius */
+      ['upback', 'M90 62 C84 67 76 70 66 73 C61 74 57 76 54 78 C62 78 72 77 80 76 C86 75 90 72 92 68 Z', ['M88 65 L60 76', 'M90 69 L72 76']],
+      /* clavicle (not tracked) */
+      ['t', 'M98 76 C90 76 80 77 70 78 C64 79 59 80 56 82 C62 82 70 81 78 80 C86 79 92 79 98 79 Z'],
       /* deltoid: anterior and lateral heads */
-      ['frontdelt', 'M88 80 C78 81 70 83 64 85 C60 92 58 102 58 112 C58 118 59 124 61 128 C64 118 68 108 72 100 C76 92 82 86 88 80 Z', ['M84 82 L63 116', 'M78 83 L60 110', 'M71 85 L59 102']],
-      ['sidedelt', 'M64 82 C54 83 46 89 44 99 C42 110 44 122 49 132 C52 128 55 126 60 128 C58 118 58 104 61 94 C62 89 63 85 64 82 Z', ['M60 85 L48 126', 'M54 86 L45 116', 'M62 92 L54 128']],
-      /* pectoralis major: clavicular and sternal heads */
-      ['chest', 'M98 80 C92 81 84 82 78 85 C72 90 68 96 66 104 C70 104 78 102 86 101 C92 100 96 100 98 100 Z', ['M96 82 L68 102', 'M90 82 L70 96', 'M97 92 L76 102']],
-      ['chest', 'M98 102 C92 102 84 103 76 105 C70 106 66 108 64 112 C64 118 66 124 70 128 C78 134 88 136 98 134 Z', ['M97 106 L66 114', 'M97 114 L68 120', 'M97 122 L72 127', 'M96 130 L80 131']],
-      /* serratus anterior (not tracked) */
-      ['', 'M66 130 C64 136 64 142 65 148 L71 146 L68 141 L72 139 L69 134 L72 132 Z', ['M66 136 L71 133', 'M65 142 L71 140']],
-      /* rectus abdominis: three tendinous rows and the lower belly */
-      ['abs', 'M99 138 L88 138 C86 144 86 150 87 154 L99 154 Z', ['M93 139 L93 153']],
-      ['abs', 'M99 157 L87 157 C86 162 86 168 87 172 L99 172 Z', ['M93 158 L93 171']],
-      ['abs', 'M99 175 L87 175 C86 180 86 186 87 190 L99 190 Z', ['M93 176 L93 189']],
-      ['abs', 'M99 193 L87 193 C86 204 88 216 92 226 C95 230 98 232 99 232 Z', ['M93 195 L94 226']],
-      /* external oblique */
-      ['abs', 'M85 136 C78 138 72 142 70 148 C70 166 72 186 74 202 C78 212 84 220 90 226 C86 214 84 200 84 186 C84 170 84 152 85 136 Z', ['M83 142 L72 158', 'M83 156 L72 174', 'M83 170 L74 190', 'M84 186 L78 206']],
-      /* biceps brachii and brachialis */
-      ['biceps', 'M57 130 C52 138 50 150 51 162 C52 170 54 176 57 178 C60 170 62 158 62 146 C62 138 60 132 57 130 Z', ['M56 134 L56 174', 'M59 138 L59 170']],
-      ['biceps', 'M50 140 C46 150 45 162 47 172 L53 178 C51 166 50 152 50 140 Z', ['M49 148 L50 172']],
-      /* forearm: brachioradialis and flexors */
-      ['forearms', 'M48 176 C42 186 38 198 36 212 C35 220 35 226 36 230 C40 218 45 204 50 192 C52 186 52 180 48 176 Z', ['M47 180 L37 224']],
-      ['forearms', 'M53 180 C51 192 47 206 43 220 C41 228 39 236 37 244 C41 238 45 230 48 220 C51 208 53 196 55 184 Z', ['M52 186 L41 236', 'M54 192 L45 230']],
-      /* tensor fasciae latae and iliopsoas / pectineus (hip flexors) */
-      ['hips', 'M72 222 C68 230 66 240 66 252 C70 248 74 242 78 236 C78 230 76 226 72 222 Z', ['M71 226 L68 248']],
-      ['hips', 'M84 230 C88 236 93 242 98 246 L98 256 C94 252 90 248 86 244 C84 240 83 234 84 230 Z', ['M86 234 L96 250']],
-      /* sartorius and adductors (inner thigh) */
-      ['hips', 'M80 238 C86 252 92 268 95 286 C96 298 95 308 92 316 C90 298 87 280 83 264 C81 254 80 246 80 238 Z', ['M82 244 L93 306']],
-      ['hips', 'M98 258 C95 268 94 282 95 298 C97 290 98 280 99 270 Z', ['M97 262 L97 292']],
+      ['frontdelt', 'M70 80 C64 81 59 83 56 86 C55 94 55 104 56 114 C57 120 58 125 60 128 C62 118 65 108 68 100 C70 93 72 87 72 82 Z', ['M69 82 L58 120', 'M64 83 L56 108', 'M71 90 L61 122']],
+      ['sidedelt', 'M55 82 C49 85 45 91 44 99 C43 108 44 117 47 125 C49 130 52 133 55 134 C55 124 54 112 55 100 C55 93 56 87 57 84 Z', ['M54 86 L48 126', 'M50 90 L45 116', 'M56 96 L52 130']],
+      /* pectoralis major: clavicular, sternocostal and abdominal parts */
+      ['chest', 'M98 81 C90 81 82 82 75 83 C71 87 69 93 68 99 C74 99 82 98 90 97 C94 97 97 97 98 97 Z', ['M96 83 L70 97', 'M88 83 L71 92', 'M97 90 L78 97']],
+      ['chest', 'M98 99 C90 99 82 100 74 101 C70 102 67 104 65 107 C65 113 67 118 70 121 C77 126 87 128 98 127 Z', ['M97 102 L67 109', 'M97 109 L68 115', 'M97 116 L71 120', 'M96 123 L80 125']],
+      ['chest', 'M97 128 C90 129 82 128 76 126 C79 131 84 134 90 135 C94 135 96 134 97 132 Z', ['M95 130 L80 129']],
+      /* serratus anterior: finger-like slips over the ribs */
+      ['', 'M66 124 C64 128 63 132 64 136 L71 134 C69 132 68 128 68 125 Z'],
+      ['', 'M64 138 C63 142 63 146 64 150 L72 147 C70 145 69 141 69 138 Z'],
+      ['', 'M64 152 C64 156 65 160 66 163 L73 159 C71 157 70 154 70 151 Z'],
+      /* rectus abdominis: four segments between tendinous lines; linea alba down the middle */
+      ['abs', 'M98 136 L89 136 C87 140 86 145 87 150 L98 150 Z', ['M93 137 L93 149']],
+      ['abs', 'M98 153 L87 153 C86 158 86 163 87 167 L98 167 Z', ['M92 154 L92 166']],
+      ['abs', 'M98 170 L87 170 C86 175 86 180 87 184 L98 184 Z', ['M92 171 L92 183']],
+      ['abs', 'M98 187 L87 187 C86 198 88 210 91 220 C94 226 96 229 98 230 Z', ['M92 189 L94 222']],
+      ['t', 'M98 134 L100 134 L100 232 L98 230 Z'],
+      /* external oblique with its rib slips */
+      ['abs', 'M85 134 C80 136 75 140 72 146 C71 156 72 168 73 180 C74 192 76 202 80 210 C83 216 86 220 89 224 C86 212 85 200 85 186 C85 170 85 152 85 134 Z', ['M83 140 L73 154', 'M83 152 L73 168', 'M84 166 L74 184', 'M84 182 L77 200', 'M85 198 L82 212']],
+      ['abs', 'M71 148 C69 152 68 156 69 160 L73 158 L72 152 Z'],
+      ['abs', 'M71 162 C70 166 70 170 71 174 L74 172 L73 166 Z'],
+      /* biceps brachii (long and short heads) and brachialis */
+      ['biceps', 'M40.3 148 C40.3 152 38.7 152 38.7 156 C38.7 160 38.2 160 38.2 164 C38.2 168 38.2 168 38.2 172 L39.3 172 C39.3 168 41 168 41 164 C41 160 42 160 42 156 C42 152 41.9 152 41.9 148 Z', ['M41.1 149.5 L38.8 170.5']], /* brachialis */
+      ['biceps', 'M45.9 130 C45.9 137 43 137 43 144 C43 151 41.6 151 41.6 158 C41.6 165 41.4 165 41.4 172 L43.6 172 C43.6 165 47.2 165 47.2 158 C47.2 151 49.9 151 49.9 144 C49.9 137 51 137 51 130 Z', ['M48.4 131.5 L42.5 170.5']], /* biceps long head */
+      ['biceps', 'M53.2 130 C53.2 136.7 49.4 136.7 49.4 143.3 C49.4 150 47.5 150 47.5 156.7 C47.5 163.3 46.7 163.3 46.7 170 L49.1 170 C49.1 163.3 53.5 163.3 53.5 156.7 C53.5 150 57.1 150 57.1 143.3 C57.1 136.7 58.9 136.7 58.9 130 Z', ['M56.1 131.5 L47.9 168.5']], /* biceps short head */
+      /* forearm flexors */
+      ['forearms', 'M39.1 168 C39.1 176 36.3 176 36.3 184 C36.3 192 34.6 192 34.6 200 C34.6 208 33.4 208 33.4 216 L33.9 216 C33.9 208 37.1 208 37.1 200 C37.1 192 39.7 192 39.7 184 C39.7 176 41.1 176 41.1 168 Z', ['M40.1 169.5 L33.7 214.5']], /* brachioradialis */
+      ['forearms', 'M42.4 172 C42.4 179 39.7 179 39.7 186 C39.7 193 38 193 38 200 C38 207 36.7 207 36.7 214 L37.1 214 C37.1 207 40 207 40 200 C40 193 42.4 193 42.4 186 C42.4 179 43.8 179 43.8 172 Z', ['M43.1 173.5 L36.9 212.5']], /* flexor carpi radialis */
+      ['forearms', 'M45.1 174 C45.1 180 42.6 180 42.6 186 C42.6 192 41 192 41 198 C41 204 39.7 204 39.7 210 L40.1 210 C40.1 204 42.7 204 42.7 198 C42.7 192 44.8 192 44.8 186 C44.8 180 46.1 180 46.1 174 Z', ['M45.6 175.5 L39.9 208.5']], /* palmaris longus */
+      ['forearms', 'M48.4 170 C48.4 177.7 45.2 177.7 45.2 185.3 C45.2 193 42.9 193 42.9 200.7 C42.9 208.3 40.8 208.3 40.8 216 L41.2 216 C41.2 208.3 45 208.3 45 200.7 C45 193 47.9 193 47.9 185.3 C47.9 177.7 49.8 177.7 49.8 170 Z', ['M49.1 171.5 L41.0 214.5']], /* flexor carpi ulnaris */
+      ['t', 'M35.2 214 C35.2 216.3 34.4 216.3 34.4 218.7 C34.4 221 33.6 221 33.6 223.3 C33.6 225.7 32.8 225.7 32.8 228 L36.7 228 C36.7 225.7 38 225.7 38 223.3 C38 221 39.3 221 39.3 218.7 C39.3 216.3 40.6 216.3 40.6 214 Z'], /* wrist flexor tendons */
+      /* thenar (thumb) */
+      ['', 'M30 240 C28 246 28 252 30 256 C32 252 33 246 33 242 Z'],
+      /* hip flexors: tensor fasciae latae, iliopsoas, pectineus */
+      ['hips', 'M69 210 C66 220 64 230 63 242 C66 238 69 234 72 230 C73 224 72 216 69 210 Z', ['M68 214 L65 236']],
+      ['hips', 'M82 222 C85 228 89 234 93 238 L95 246 C91 242 87 238 84 234 C82 230 81 226 82 222 Z', ['M84 226 L93 242']],
+      ['hips', 'M92 240 C94 244 96 248 98 250 L98 258 C96 254 94 250 92 246 Z'],
+      /* sartorius (strap across the thigh) and adductor longus, gracilis */
+      ['hips', 'M72 228 C78 244 84 262 89 282 C92 296 93 308 93 320 L90 322 C88 306 86 292 82 276 C78 260 74 244 70 232 Z', ['M72 232 L91 318']],
+      ['hips', 'M96 252 C94 262 93 272 93 284 C94 280 96 274 98 268 L98 254 Z'],
+      ['hips', 'M98 262 C96 276 95 292 96 308 C97 300 98 290 99 280 Z'],
       /* quadriceps: vastus lateralis, rectus femoris, vastus medialis */
-      ['quads', 'M70 252 C65 270 63 290 64 310 C65 322 68 330 73 336 C75 328 75 316 74 302 C73 284 73 266 70 252 Z', ['M68 260 L67 320', 'M72 270 L71 330']],
-      ['quads', 'M79 248 C75 266 74 288 75 308 C76 320 78 328 81 332 C84 324 86 312 86 298 C86 278 84 262 79 248 Z', ['M79 254 L78 322', 'M82 264 L82 324', 'M77 268 L77 304']],
-      ['quads', 'M90 296 C94 306 96 318 93 330 C90 336 85 338 82 336 C86 328 88 318 88 308 C88 302 89 298 90 296 Z', ['M90 302 L85 332']],
-      /* knee (patella, not tracked) */
-      ['', 'M76 338 C74 344 76 350 80 351 C84 350 86 344 84 338 C82 335 78 335 76 338 Z'],
-      /* lower leg: tibialis anterior (not tracked), gastrocnemius medial head and soleus seen from the front */
-      ['', 'M74 356 C71 370 71 386 73 400 C74 406 76 410 78 412 C79 398 80 382 80 368 C80 362 78 358 74 356 Z', ['M75 360 L77 406']],
-      ['calves', 'M84 354 C89 362 92 374 92 388 C91 396 89 402 86 406 C84 392 82 376 82 364 C82 359 83 356 84 354 Z', ['M86 360 L87 400']],
-      ['calves', 'M71 364 C69 376 69 390 71 402 L73 400 C72 388 72 376 71 364 Z']
+      ['quads', 'M66 236 C62 252 61 270 62 288 C63 302 65 314 69 322 C71 316 72 306 72 294 C72 276 71 258 70 240 Z', ['M65 244 L66 312', 'M69 252 L70 318']],
+      ['quads', 'M76 240 C73 256 72 274 73 292 C74 304 76 314 79 320 C82 312 84 300 84 288 C84 272 81 256 76 240 Z', ['M76 246 L77 314', 'M79 256 L80 316', 'M74 262 L75 300']],
+      ['quads', 'M88 286 C92 296 93 306 91 316 C89 322 85 324 81 323 C84 316 86 306 87 298 C87 292 87 288 88 286 Z', ['M88 292 L84 320']],
+      /* iliotibial band (fascia) */
+      ['t', 'M62 268 C62 284 63 298 65 310 L67 310 C65 296 64 282 64 268 Z'],
+      /* patella and patellar tendon */
+      ['t', 'M76 324 C74 330 75 336 79 338 C83 337 85 331 84 325 C82 322 78 322 76 324 Z'],
+      ['t', 'M78 338 L82 338 L81 348 L79 348 Z'],
+      /* lower leg: tibialis anterior, extensor digitorum longus, fibularis longus (not tracked); gastrocnemius medial head and soleus (calves) */
+      ['', 'M74 346 C72 360 72 374 74 388 C75 396 77 402 78 406 C79 392 80 378 80 364 C80 356 78 350 74 346 Z', ['M75 350 L78 400']],
+      ['', 'M70 350 C68 362 68 374 70 386 L73 386 C72 374 72 362 72 352 Z'],
+      ['', 'M68 342 C67 352 67 362 68 370 L70 368 C69 360 69 350 70 344 Z'],
+      ['calves', 'M84 344 C89 352 92 364 92 378 C91 386 89 392 86 396 C84 382 82 368 82 356 C82 350 83 346 84 344 Z', ['M86 350 L87 390']],
+      ['calves', 'M86 398 C88 392 90 386 91 380 L92 392 C91 398 89 402 87 404 Z'],
+      /* foot */
+      ['t', 'M78 408 C78 412 79 416 80 418 L86 418 C86 414 86 410 85 406 Z']
     ],
     back: [
       /* trapezius: upper, middle and lower fibres */
-      ['upback', 'M100 58 C96 64 90 70 82 74 C74 78 66 80 60 82 C68 88 78 96 86 104 C90 118 94 134 97 150 C98 156 99 162 100 166 Z', ['M98 64 L64 82', 'M99 80 L72 88', 'M99 96 L84 100', 'M99 116 L90 108', 'M99 140 L94 124']],
+      ['upback', 'M100 46 C97 52 94 58 90 62 C84 67 76 70 66 73 C61 74 57 76 54 79 C62 82 70 84 76 86 C82 88 88 92 92 96 L100 98 Z', ['M99 52 L60 78', 'M99 66 L66 80', 'M99 82 L76 86', 'M99 94 L88 92']],
+      ['upback', 'M100 98 L92 96 C88 100 84 104 80 108 C86 112 92 114 97 116 L100 116 Z', ['M99 102 L84 108', 'M99 110 L90 112']],
+      ['upback', 'M100 116 L97 116 C93 118 89 120 86 124 C89 138 93 150 97 160 L100 164 Z', ['M99 122 L89 126', 'M99 136 L92 134', 'M99 150 L96 146']],
+      /* spine of the scapula and the trapezius aponeurosis (pale) */
+      ['t', 'M78 96 C72 98 66 100 62 104 L64 106 C68 103 74 101 80 99 Z'],
+      ['t', 'M100 92 L96 94 L96 106 L100 108 Z'],
       /* deltoid: posterior and lateral heads */
-      ['reardelt', 'M76 86 C68 86 62 88 58 92 C56 102 56 114 58 124 C62 116 68 106 74 98 C78 94 80 90 76 86 Z', ['M72 88 L59 118', 'M66 89 L57 108']],
-      ['sidedelt', 'M60 83 C52 84 46 90 44 100 C42 110 44 122 49 132 C52 128 55 126 58 126 C56 116 56 102 58 92 C59 88 60 86 60 83 Z', ['M57 86 L48 126', 'M52 88 L45 114']],
-      /* infraspinatus and teres major */
-      ['upback', 'M84 106 C78 104 70 104 64 108 C62 114 63 120 66 124 C72 124 80 120 86 114 Z', ['M82 108 L66 120', 'M84 112 L70 122']],
-      ['upback', 'M66 126 C64 130 64 134 66 138 C72 138 78 134 82 128 Z', ['M66 130 L80 130']],
-      /* latissimus dorsi */
-      ['lats', 'M68 140 C66 154 66 170 70 184 C74 196 82 206 92 212 C96 214 99 214 100 214 L100 172 C96 166 92 156 88 146 C86 136 84 128 82 126 C78 134 72 138 68 140 Z', ['M70 146 L96 208', 'M72 160 L94 200', 'M80 140 L98 186', 'M70 176 L86 204']],
-      /* erector spinae */
-      ['lowback', 'M99 168 L92 166 C90 182 89 200 89 214 C89 222 92 230 99 234 Z', ['M95 170 L95 230', 'M92 178 L92 220']],
-      /* triceps: long and lateral heads */
-      ['triceps', 'M58 128 C54 138 52 150 52 162 C53 170 55 176 58 178 C61 168 62 156 62 144 C62 136 60 130 58 128 Z', ['M57 132 L57 174', 'M60 138 L60 168']],
-      ['triceps', 'M50 132 C46 142 45 154 46 166 C47 172 49 176 52 178 C51 166 51 152 52 140 C52 136 51 133 50 132 Z', ['M49 138 L49 172']],
+      ['reardelt', 'M76 88 C70 88 64 90 59 92 C57 100 56 110 57 120 C58 125 59 128 60 130 C63 120 66 110 70 102 C73 96 76 92 76 88 Z', ['M73 90 L59 124', 'M67 90 L57 112', 'M76 96 L63 126']],
+      ['sidedelt', 'M57 82 C50 84 45 90 44 98 C43 108 44 118 47 126 C49 130 52 133 55 134 C55 124 55 110 56 98 C56 92 57 86 57 82 Z', ['M55 86 L48 126', 'M51 90 L45 116']],
+      /* infraspinatus, teres minor, teres major */
+      ['upback', 'M84 106 C78 105 70 106 65 110 C63 116 64 122 67 126 C73 126 80 122 85 116 Z', ['M82 108 L66 120', 'M84 112 L70 124', 'M78 106 L65 114']],
+      ['upback', 'M66 127 C64 130 63 133 64 136 C68 136 72 134 75 131 Z'],
+      ['upback', 'M65 137 C63 141 63 145 65 148 C70 148 76 145 80 140 C78 136 74 135 70 136 Z', ['M66 142 L78 140']],
+      /* latissimus dorsi and the thoracolumbar fascia */
+      ['lats', 'M66 150 C65 162 66 174 69 186 C72 196 78 204 86 210 C90 212 94 214 98 214 L98 190 C94 184 91 176 89 168 C87 158 86 148 84 142 C78 146 72 149 66 150 Z', ['M68 156 L92 206', 'M70 170 L90 204', 'M78 150 L96 190', 'M72 184 L84 206']],
+      ['lats', 'M86 126 C88 136 90 148 92 160 C94 170 96 178 98 184 L98 166 C95 158 92 148 90 138 C89 132 88 128 86 126 Z'],
+      ['t', 'M98 186 L100 186 L100 208 L98 208 Z'],
+      /* erector spinae (lower back), seen through the fascia */
+      ['lowback', 'M98 160 L92 160 C90 176 89 192 89 206 C89 214 92 222 98 228 Z', ['M95 164 L95 224', 'M92 172 L92 214']],
+      /* external oblique (flank, from behind) */
+      ['abs', 'M69 188 C68 196 68 204 69 212 C73 208 78 206 82 206 C78 200 74 194 69 188 Z'],
+      /* triceps: lateral, long and medial heads */
+      ['triceps', 'M41.8 130 C41.8 136 39.5 136 39.5 142 C39.5 148 39.1 148 39.1 154 C39.1 160 39.6 160 39.6 166 L42.3 166 C42.3 160 45.5 160 45.5 154 C45.5 148 47.7 148 47.7 142 C47.7 136 48.2 136 48.2 130 Z', ['M45.0 131.5 L40.9 164.5']], /* triceps lateral head */
+      ['triceps', 'M50.5 130 C50.5 136.3 47 136.3 47 142.7 C47 149 45.4 149 45.4 155.3 C45.4 161.7 45.4 161.7 45.4 168 L49.3 168 C49.3 161.7 54 161.7 54 155.3 C54 149 57.3 149 57.3 142.7 C57.3 136.3 58.8 136.3 58.8 130 Z', ['M54.7 131.5 L47.3 166.5']], /* triceps long head */
+      ['triceps', 'M45.4 156 C45.4 158.7 42.7 158.7 42.7 161.3 C42.7 164 42.8 164 42.8 166.7 C42.8 169.3 43.1 169.3 43.1 172 L45.9 172 C45.9 169.3 47.9 169.3 47.9 166.7 C47.9 164 49.6 164 49.6 161.3 C49.6 158.7 48.8 158.7 48.8 156 Z', ['M47.1 157.5 L44.5 170.5']], /* triceps medial head */
+      ['t', 'M50 172 C50 175 51 178 53 180 L56 179 C56 176 56 174 56 172 Z'], /* olecranon / triceps tendon */
       /* forearm extensors */
-      ['forearms', 'M50 180 C44 190 40 202 37 216 C36 224 36 232 37 238 C42 226 47 212 52 198 C54 190 54 184 50 180 Z', ['M49 184 L38 230', 'M52 190 L42 226']],
-      ['forearms', 'M56 182 C55 194 52 208 48 222 C46 230 44 236 42 240 C47 232 52 220 55 208 C57 198 58 190 56 182 Z', ['M56 188 L45 234']],
-      /* gluteus medius and maximus */
-      ['glutes', 'M98 212 C88 210 76 214 70 224 C70 230 72 234 74 236 C80 228 90 224 99 224 Z', ['M96 214 L74 230', 'M88 213 L72 226']],
-      ['glutes', 'M99 226 C88 226 78 230 72 240 C68 250 69 262 74 270 C80 278 90 280 99 278 Z', ['M98 232 L72 256', 'M98 246 L74 268', 'M98 260 L82 276', 'M90 228 L70 244']],
-      /* hamstrings: biceps femoris, semitendinosus / semimembranosus */
-      ['hams', 'M74 280 C68 296 66 316 70 332 C73 340 77 345 82 348 C84 336 84 320 83 304 C82 294 79 286 74 280 Z', ['M73 288 L79 342', 'M78 288 L82 338', 'M70 306 L76 340']],
-      ['hams', 'M86 280 C85 298 86 316 88 332 C90 340 93 345 97 346 C98 332 98 314 96 298 C95 290 91 284 86 280 Z', ['M88 288 L93 342', 'M92 288 L96 338']],
-      /* adductor magnus (inner thigh, from behind) */
-      ['hips', 'M99 280 C97 290 97 302 98 314 C99 306 99 296 99 288 Z'],
-      /* gastrocnemius: lateral and medial heads, soleus below */
-      ['calves', 'M77 350 C72 360 71 374 74 386 C76 392 80 394 82 392 C84 382 84 368 82 356 C81 352 79 350 77 350 Z', ['M77 356 L80 388']],
-      ['calves', 'M86 350 C85 362 86 376 88 388 C90 394 94 394 95 388 C96 376 94 362 90 352 C89 350 87 350 86 350 Z', ['M88 356 L92 388']],
-      ['calves', 'M76 392 C75 400 76 408 78 412 L90 412 C91 406 91 398 90 392 C86 396 80 396 76 392 Z', ['M80 396 L80 410', 'M86 396 L86 410']]
+      ['forearms', 'M39.2 168 C39.2 175.7 36.4 175.7 36.4 183.3 C36.4 191 34.8 191 34.8 198.7 C34.8 206.3 33.8 206.3 33.8 214 L34.4 214 C34.4 206.3 37.5 206.3 37.5 198.7 C37.5 191 40.1 191 40.1 183.3 C40.1 175.7 41.4 175.7 41.4 168 Z', ['M40.3 169.5 L34.1 212.5']], /* extensor carpi radialis */
+      ['forearms', 'M42.6 174 C42.6 181 39.7 181 39.7 188 C39.7 195 37.9 195 37.9 202 C37.9 209 36.7 209 36.7 216 L37.3 216 C37.3 209 40.6 209 40.6 202 C40.6 195 43.1 195 43.1 188 C43.1 181 44.3 181 44.3 174 Z', ['M43.4 175.5 L37.0 214.5']], /* extensor digitorum */
+      ['forearms', 'M46.2 174 C46.2 181 43.3 181 43.3 188 C43.3 195 41.3 195 41.3 202 C41.3 209 39.5 209 39.5 216 L39.9 216 C39.9 209 43.1 209 43.1 202 C43.1 195 45.7 195 45.7 188 C45.7 181 47.4 181 47.4 174 Z', ['M46.8 175.5 L39.7 214.5']], /* extensor carpi ulnaris */
+      ['forearms', 'M49.1 172 C49.1 178.7 46.4 178.7 46.4 185.3 C46.4 192 44.3 192 44.3 198.7 C44.3 205.3 42.4 205.3 42.4 212 L42.6 212 C42.6 205.3 45.4 205.3 45.4 198.7 C45.4 192 47.9 192 47.9 185.3 C47.9 178.7 49.7 178.7 49.7 172 Z', ['M49.4 173.5 L42.5 210.5']], /* flexor carpi ulnaris edge */
+      ['t', 'M34.2 214 C34.2 216.3 33.4 216.3 33.4 218.7 C33.4 221 32.7 221 32.7 223.3 C32.7 225.7 32 225.7 32 228 L36.2 228 C36.2 225.7 37.5 225.7 37.5 223.3 C37.5 221 38.8 221 38.8 218.7 C38.8 216.3 40.1 216.3 40.1 214 Z'], /* extensor tendons */
+      /* gluteus medius and gluteus maximus */
+      ['glutes', 'M98 208 C88 206 78 208 71 214 C69 220 69 226 70 230 C76 224 86 220 98 220 Z', ['M96 210 L73 224', 'M86 208 L71 220']],
+      ['glutes', 'M98 222 C88 222 79 226 73 234 C68 244 68 256 72 266 C77 274 87 278 98 276 Z', ['M97 228 L71 252', 'M97 242 L72 264', 'M97 256 L80 274', 'M88 224 L70 240']],
+      /* iliotibial band */
+      ['t', 'M64 240 C62 260 62 282 64 304 L67 304 C65 282 65 260 67 240 Z'],
+      /* hamstrings: biceps femoris (outer), semitendinosus and semimembranosus (inner); adductor magnus, gracilis */
+      ['hams', 'M72 278 C68 292 67 308 69 322 C71 332 74 338 78 342 C80 332 80 318 79 304 C78 294 76 284 72 278 Z', ['M71 286 L77 336', 'M75 286 L79 332', 'M69 304 L74 334']],
+      ['hams', 'M82 280 C81 296 82 312 84 326 C86 334 89 339 92 340 C93 328 93 312 91 298 C90 290 87 284 82 280 Z', ['M84 288 L90 336', 'M88 288 L92 330']],
+      ['hams', 'M92 296 C94 306 95 318 94 330 L92 336 C93 324 93 310 92 296 Z'],
+      ['hips', 'M99 278 C96 288 95 300 96 312 C97 304 98 294 99 288 Z'],
+      ['hips', 'M97 312 C96 320 95 328 94 336 L96 336 C97 328 98 320 98 312 Z'],
+      /* back of the knee (popliteal fossa, not tracked) */
+      ['', 'M78 342 C80 346 84 348 88 346 C90 344 92 342 92 340 C88 342 82 343 78 342 Z'],
+      /* gastrocnemius: lateral and medial heads; soleus; fibularis; Achilles tendon */
+      ['calves', 'M76 346 C71 356 70 370 73 382 C75 388 78 390 81 388 C83 378 83 364 81 352 C80 348 78 346 76 346 Z', ['M76 352 L79 384', 'M73 362 L77 382']],
+      ['calves', 'M84 346 C83 358 84 372 86 384 C88 390 92 390 93 384 C94 372 93 358 89 348 C88 346 86 346 84 346 Z', ['M86 352 L90 384', 'M89 356 L92 380']],
+      ['calves', 'M73 386 C72 394 73 400 76 404 L80 400 C79 396 78 392 77 388 Z'],
+      ['calves', 'M92 386 C93 394 92 400 89 404 L86 400 C87 396 88 392 89 388 Z'],
+      ['', 'M68 352 C67 362 67 372 69 382 L71 380 C70 370 70 360 70 352 Z'],
+      ['t', 'M80 392 C80 398 80 404 79 410 L86 410 C85 404 85 398 85 392 C83 394 82 394 80 392 Z'],
+      ['t', 'M76 410 C75 416 75 422 78 426 L88 426 C90 422 90 416 88 410 Z']
     ]
   };
   var AN_N = 0;
   function hmFigure(view, cnt, mode, opt) {
-    var svg = svgEl('svg', { viewBox: '0 0 200 440', role: 'img', 'aria-label': (view === 'front' ? 'Front' : 'Back') + ' of the body: each muscle is shaded by sets. The list below has the same numbers.' }); svg.id = 'hm-' + view; svg.style.cssText = 'flex:1 1 130px;min-width:0;max-width:190px;height:auto';
+    var svg = svgEl('svg', { viewBox: '0 0 200 440', role: 'img', 'aria-label': (view === 'front' ? 'Front' : 'Back') + ' of the body: each muscle is shaded by sets. The list below has the same numbers.' }); svg.id = 'hm-' + view; svg.style.cssText = S.hmBig ? 'flex:1 1 100%;min-width:0;max-width:420px;height:auto;cursor:zoom-out' : 'flex:1 1 130px;min-width:0;max-width:190px;height:auto;cursor:zoom-in';
+    svg.setAttribute('tabindex', '0'); svg.setAttribute('aria-description', S.hmBig ? 'Tap to make smaller' : 'Tap to enlarge');
+    var zoom = function (ev) { if (ev.type === 'keydown' && ev.key !== 'Enter' && ev.key !== ' ') return; if (ev.type === 'keydown') ev.preventDefault(); S.hmBig = !S.hmBig; render(); };
+    svg.addEventListener('click', zoom); svg.addEventListener('keydown', zoom);
+    if (S.hmBig) setTimeout(function () { if (svg.parentNode) { svg.parentNode.style.flexWrap = 'wrap'; svg.parentNode.style.justifyContent = 'center'; } }, 0);
     var gid = 'hmsh' + (++AN_N), defs = svgEl('defs'), g = svgEl('radialGradient', { id: gid, cx: '40%', cy: '35%', r: '75%' });
     [['0', '#fff', '.26'], ['.55', '#fff', '0'], ['1', '#000', '.3']].forEach(function (x) { g.appendChild(svgEl('stop', { offset: x[0], 'stop-color': x[1], 'stop-opacity': x[2] })); });
     defs.appendChild(g); svg.appendChild(defs);
@@ -3968,6 +4032,7 @@ window.Complaint = (function () {
     /* body outline: stroked first, then filled again so the midline seam disappears */
     [true, false].forEach(function (strk) { [false, true].forEach(function (m) { path(AN_BODY[view], strk ? { fill: 'var(--surface-2)', stroke: 'var(--muted)', strokeWidth: '2.4' } : { fill: 'var(--surface-2)', stroke: 'var(--surface-2)', strokeWidth: '0.9' }, m); }); });
     AN_SH[view].forEach(function (sp) {
+      if (sp[0] === 't') { [false, true].forEach(function (m) { path(sp[1], { fill: 'var(--muted)', opacity: '0.4', stroke: 'none' }, m); }); return; }
       var key = sp[0], lv = key ? hmLevel(cnt[key] || 0, mode) : 0;
       var fill = !key ? 'var(--surface-2)' : opt ? opt.color(key) : lv ? HM_COL[lv] : 'var(--line)';
       if (key && opt && /surface-2/.test(fill)) fill = 'var(--line)';
@@ -4404,7 +4469,7 @@ window.Complaint = (function () {
     Object.keys(S.board || {}).forEach(function (id) {
       var e = S.board[id]; if (!e || e.blocked || id === me || e.scope !== sc || !cmpNickOk(e.nick) || !(now - (e.ts || 0) < CMP_WIN)) return;
       if (sc === 'open' ? e.youth : e.grp !== key) return;
-      rows.push({ id: id, nick: e.nick, wn: e.wk === mon ? (e.wn | 0) : 0, streak: e.wk >= prev ? (e.streak | 0) : 0 });
+      rows.push({ id: id, nick: e.nick, wn: e.wk && mondayOf(e.wk) === mon ? (e.wn | 0) : 0, streak: e.wk && mondayOf(e.wk) >= prev ? (e.streak | 0) : 0 });
     });
     if (mine) { var m = cmpMetrics(doc); rows.push({ id: me, nick: doc.compare.nick.trim(), wn: m.wn, streak: m.streak, me: true }); }
     var youthTeam = sc === 'team' && isYouth(doc);
@@ -4538,7 +4603,7 @@ window.Complaint = (function () {
   function frAgo(d) { if (!d) return 'no workouts yet'; var n = Math.round((new Date(today() + 'T00:00:00Z') - new Date(d + 'T00:00:00Z')) / 864e5); return n <= 0 ? 'today' : n === 1 ? 'yesterday' : n + ' days ago'; }
   function friendsPanel(doc, uid) {
     var p = el('section', 'panel'); p.appendChild(el('h2', null, 'Friends'));
-    if (!frOk(doc)) { p.appendChild(el('p', 'fine', 'Friends are for adults 18 and older who are not in a rehab program. Your team can still compare within a position group if a coach turns that on.')); return p; }
+    if (!frOk(doc)) { p.appendChild(el('p', 'fine', 'Friends are for adults 18 and older. Your team can still compare within a position group if a coach turns that on.')); return p; }
     if (S.mode !== 'db') { p.appendChild(el('p', 'fine', 'Friends need a saved account. Open the page from its own link to use them.')); return p; }
     var f = doc.friends || {}, list = Array.isArray(f.list) ? f.list : [], mon = mondayOf(today()), prev = addDays(mon, -7);
     p.appendChild(el('p', 'fine', 'See how your friends’ weeks are going, and let them see yours. It works with a private code. You see a friend only if they gave you their code, and they see you only if you gave them yours.'));
@@ -4549,7 +4614,7 @@ window.Complaint = (function () {
       var hd = el('div'); hd.style.cssText = 'display:flex;justify-content:space-between;gap:8px;align-items:baseline;flex-wrap:wrap'; hd.appendChild(el('b', null, x.label || (c && c.nick) || 'Friend'));
       var rm = el('button', 'ghost small', 'Remove'); rm.type = 'button'; rm.id = 'fr-rm-' + i; rm.setAttribute('aria-label', 'Remove ' + (x.label || 'friend')); rm.addEventListener('click', function () { var o = (doc.friends || {}); doc.friends = Object.assign({}, o, { list: list.filter(function (y, j) { return j !== i; }) }); saveDoc(uid, ['friends']); render(); }); hd.appendChild(rm); r.appendChild(hd);
       if (!c) r.appendChild(el('p', 'fine', 'Loading...')); else if (c === 'missing') r.appendChild(el('p', 'fine', 'Nothing to show. They may have turned sharing off or changed their code, or the code was typed wrong.'));
-      else { var wn = c.wk === mon ? (c.wn | 0) : 0, sk = c.wk >= prev ? (c.streak | 0) : 0; r.appendChild(el('p', 'note', wn + (wn === 1 ? ' day' : ' days') + ' this week, ' + sk + (sk === 1 ? ' week' : ' weeks') + ' in a row.')); r.appendChild(el('p', 'fine', 'Last trained ' + frAgo(c.last) + (c.kind ? ': ' + c.kind : '') + '.')); }
+      else { var wn = c.wk && mondayOf(c.wk) === mon ? (c.wn | 0) : 0, sk = c.wk && mondayOf(c.wk) >= prev ? (c.streak | 0) : 0; r.appendChild(el('p', 'note', wn + (wn === 1 ? ' day' : ' days') + ' this week, ' + sk + (sk === 1 ? ' week' : ' weeks') + ' in a row.')); r.appendChild(el('p', 'fine', 'Last trained ' + frAgo(c.last) + (c.kind ? ': ' + c.kind : '') + '.')); }
       lst.appendChild(r);
     });
     p.appendChild(lst);
@@ -4775,7 +4840,7 @@ window.Complaint = (function () {
     var p = el('section', 'panel'); p.id = 'codes-panel'; p.appendChild(el('h2', null, 'Join codes'));
     ;
     var mine = S.codes || {}, can = { team: S.role === 'coach' || S.role === 'at', pt: S.role === 'pt' || S.role === 'at' };
-    [['team', 'Team code'], ['pt', 'PT program code']].forEach(function (k) {
+    [['team', 'Team code']].forEach(function (k) {
       var kind = k[0], row = el('div'); row.id = 'jc-' + kind; row.style.cssText = 'border-top:1px solid var(--line);padding:10px 0'; row.appendChild(el('b', null, k[1]));
       var have = mine[kind] && jcNorm(mine[kind]).length === 10 && jcNeeded(kind);
       if (have) { var c = el('p', 'note'); c.id = 'jc-show-' + kind; c.style.cssText = 'font-size:20px;font-weight:700;letter-spacing:.04em'; c.textContent = jcShow(mine[kind]); row.appendChild(c); }
@@ -4844,7 +4909,7 @@ window.Complaint = (function () {
         heads++; cur = null; return;
       }
       m = /^(monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thur|thu|friday|fri|saturday|sat|sunday|sun)\b\.?(.*)$/i.exec(ln);
-      if (m && !EX_RE.test(m[2].replace(/^[\s,:\-–—]+/, ''))) { startEv(addDays(ws, WDAYS[m[1].toLowerCase()]), m[2].replace(/^[\s,:\-–—]+/, '')); return; }
+      if (m && !EX_RE.test(m[2].replace(/^[\s,:\-–—]+/, ''))) { startEv(addDays(ws, wkOff(WDAYS[m[1].toLowerCase()])), m[2].replace(/^[\s,:\-–—]+/, '')); return; }
       m = /^(\d{4}-\d{1,2}-\d{1,2}|\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)\b[\s,:\-–—]*(.*)$/.exec(ln);
       if (m && !EX_RE.test(m[2])) { var d1 = parseDateTok(m[1]); if (d1) { startEv(d1, m[2]); ws = mondayOf(d1); return; } errs.push('Line ' + lineNo + ': could not read the date "' + m[1] + '".'); cur = null; return; }
       var x = EX_RE.exec(ln), lift = null;
@@ -5067,7 +5132,7 @@ window.Complaint = (function () {
     for (var w = 0; w < wks; w++) {
       var weekEv = [];
       ds.forEach(function (dayIdx, k) {
-        var x = P.week[k % d], date = addDays(w0, w * 7 + dayIdx), skill = !!x.sk || x.focus === FOCUS.skill[0], cardio = [FOCUS.run[0], FOCUS.bike[0], FOCUS.swim[0], FOCUS.aero[0], FOCUS.easy[0]].indexOf(x.focus) !== -1;
+        var x = P.week[k % d], date = addDays(w0, w * 7 + wkOff(dayIdx)), skill = !!x.sk || x.focus === FOCUS.skill[0], cardio = [FOCUS.run[0], FOCUS.bike[0], FOCUS.swim[0], FOCUS.aero[0], FOCUS.easy[0]].indexOf(x.focus) !== -1;
         var e = newEvent(date, skill ? 'practice' : (cardio ? 'cardio' : 'lift')); e.plan = 1;
         e.title = skill ? (x.sk ? x.focus : 'Sparring, drills or practice') : x.focus;
         if (skill) e.note = 'Technique, drills and sparring are set by your coach. This marks where they fit in your week.' + '';
@@ -5334,7 +5399,7 @@ window.Complaint = (function () {
     var p = el('section', 'panel'), mon = mondayOf(today()), n = sessionsThisWeek(doc);
     p.appendChild(el('h2', null, 'This week')); var row = el('div', 'weekstrip');
     var done = {}; (doc.sessions || []).forEach(function (x) { if (x && x.date) done[x.date] = 1; });
-    ['M', 'T', 'W', 'T', 'F', 'S', 'S'].forEach(function (l, i) { var ds = addDays(mon, i), c = el('div', 'wd' + (done[ds] ? ' on' : '') + (ds === today() ? ' now' : '')); c.appendChild(el('span', null, l)); c.appendChild(el('i', null, done[ds] ? '✓' : '')); c.setAttribute('aria-label', dayLabel(ds) + (done[ds] ? ', logged' : ', nothing logged')); row.appendChild(c); });
+    ['S', 'M', 'T', 'W', 'T', 'F', 'S'].forEach(function (l, i) { var ds = addDays(mon, i), c = el('div', 'wd' + (done[ds] ? ' on' : '') + (ds === today() ? ' now' : '')); c.appendChild(el('span', null, l)); c.appendChild(el('i', null, done[ds] ? '✓' : '')); c.setAttribute('aria-label', dayLabel(ds) + (done[ds] ? ', logged' : ', nothing logged')); row.appendChild(c); });
     p.appendChild(row); var wsN = weekStreak(doc); p.appendChild(el('p', 'fine', n + (n === 1 ? ' session' : ' sessions') + ' this week.' + (wsN > 1 ? ' ' + wsN + ' weeks in a row.' : ''))); return p;
   }
   function dayNavPanel(doc, uid) {
@@ -5471,7 +5536,7 @@ window.Complaint = (function () {
     L.push(typeof age === 'number' ? 'Age ' + age + ': ' + (age < 18 ? 'the under-18 guidance is used, with a qualified adult supervising and no maximal loads.' : age >= 65 ? 'the older-adult guidance is used, which adds balance work.' : 'the adult guidance is used.') : 'No age entered, so your reference group (' + (youth ? 'student or youth' : 'adult') + ') was used. Add your age in About me to fine-tune this.');
     L.push(pr.experience === 'new' ? 'Experience: new, so the plan starts at the low end and asks a trainer to check your form.' : pr.experience ? 'Experience: ' + ({ some: 'some', exp: 'experienced' }[pr.experience] || pr.experience) + '.' : 'Experience not entered. Add it in About me.');
     L.push(P.mode === 'full' ? 'Screening: your answers allowed specific amounts.' : P.mode === 'youth' ? 'Under 18: the plan shows guidance and an example week, not loads.' : 'Screening: your answers mean you get an outline, not specific loads, until you have checked with a clinician.');
-    L.push('Schedule: ' + (Array.isArray(A.dayset) && A.dayset.length ? A.dayset.slice().sort().map(function (k) { return DAYN[k]; }).join(', ') : 'no days chosen') + (A.place ? ' · ' + A.place : '') + '.');
+    L.push('Schedule: ' + (Array.isArray(A.dayset) && A.dayset.length ? sunSort(A.dayset).map(function (k) { return DAYN[k]; }).join(', ') : 'no days chosen') + (A.place ? ' · ' + A.place : '') + '.');
     L.push('Gender, sex assigned at birth and height do not change the amounts. The guidelines this plan uses give the same weekly amounts for every gender and body size within an age group. Starting weights come from your own lifts, so they fit you, not a chart.');
     if (pr.motivation) L.push('In your words, you want: ' + pr.motivation);
     L.forEach(function (x) { d.appendChild(el('p', 'fine', x)); }); return d;
@@ -5879,7 +5944,7 @@ window.Complaint = (function () {
     } else {
       p.appendChild(el('h2', null, 'Your week')); 
       var dr = el('div'); dr.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px 12px'; var dch = []; var dset = Array.isArray(A.dayset) ? A.dayset : [];
-      DAYN.forEach(function (n, k) { var l = el('label', 'check'), c = el('input'); c.type = 'checkbox'; c.id = 'pl-day-' + k; c.checked = dset.indexOf(k) !== -1; dch.push(c); l.appendChild(c); l.appendChild(document.createTextNode(n)); dr.appendChild(l); });
+      SUN_ORDER.forEach(function (k) { var n = DAYN[k]; var l = el('label', 'check'), c = el('input'); c.type = 'checkbox'; c.id = 'pl-day-' + k; c.checked = dset.indexOf(k) !== -1; dch[k] = c; l.appendChild(c); l.appendChild(document.createTextNode(n)); dr.appendChild(l); });
       f.appendChild(field('Days you train (tick each one)', dr, 'pl-day-0'));
       var mm = sel('pl-mins', [['', 'Not sure'], ['20', 'About 20 minutes'], ['30', 'About 30 minutes'], ['45', 'About 45 minutes'], ['60', 'About 60 minutes'], ['90', 'About 90 minutes']]); mm.value = A.mins || ''; f.appendChild(field('Time per session', mm, 'pl-mins'));
       var vs = null; if (!isYouth(doc)) { vs = sel('pl-vol', [['std', '2 to 3 sets, stopping with 1 to 3 good reps left'], ['two', '2 hard sets, taken close to failure (shorter workouts)']]); vs.value = A.vol === 'two' ? 'two' : 'std'; f.appendChild(field('Sets per exercise', vs, 'pl-vol')); }
@@ -6012,7 +6077,7 @@ window.Complaint = (function () {
     var lrS = learnFromLogs(d); if (lrS.ready && lrS.seq.length) p.appendChild(el('p', 'note', 'Learned from their logs (' + lrS.n + ' workouts): ' + lrS.seq.map(seqName).join(', ') + (lrS.cardio ? ' · cardio about ' + lrS.cardio + ' days a week' : '') + '.'));
     var swS = ((d.moves || {}).swap) || {}; var swK = Object.keys(swS); if (swK.length) p.appendChild(el('p', 'note', 'Movements they chose to swap in: ' + swK.map(function (g) { return swS[g]; }).join(', ') + '.'));
     if (A.active) p.appendChild(el('p', 'note', 'Training under this plan. Planned sessions finished: ' + (A.done | 0) + '.'));
-    p.appendChild(el('p', 'note', 'Days: ' + (Array.isArray(A.dayset) && A.dayset.length ? A.dayset.slice().sort().map(function (k) { return DAYN[k]; }).join(', ') : (A.days ? A.days + ' a week' : 'not set')) + (A.mins ? ' · about ' + A.mins + ' min' : '') + (A.place ? ' · ' + A.place : '')));
+    p.appendChild(el('p', 'note', 'Days: ' + (Array.isArray(A.dayset) && A.dayset.length ? sunSort(A.dayset).map(function (k) { return DAYN[k]; }).join(', ') : (A.days ? A.days + ' a week' : 'not set')) + (A.mins ? ' · about ' + A.mins + ' min' : '') + (A.place ? ' · ' + A.place : '')));
     var P = planFor(d); if (P) P.week.forEach(function (x) { p.appendChild(el('p', 'fine', x.day + ': ' + x.focus + (P.approved && x.ex.length ? ' (' + x.ex.join(', ') + ')' : ''))); });
     if (P && P.approved) p.appendChild(el('p', 'note', 'This week was approved by the athlete from the app\u2019s suggestion.'));
     var srd = splitRead(d); if (srd.n >= 3) p.appendChild(el('p', 'fine', 'The app\u2019s read of their split: ' + (srd.key ? SP_NAME[srd.key] : 'unclear') + ', confidence: ' + SP_LEVEL[srd.level].toLowerCase() + (d.splitRead && d.splitRead.ok === true ? ', confirmed by the athlete' : '') + '.'));
@@ -6405,7 +6470,7 @@ window.Complaint = (function () {
       var f = el('form'); f.noValidate = true; f.style.cssText = 'display:grid;gap:12px;margin-top:12px';
       var lab = inp('j-label', 'text', 'Name, nickname or ID'); f.appendChild(field('Name or ID', lab, 'j-label'));
       var gr = sel('j-group', [['youth', 'Student or youth athlete'], ['adult', 'Adult']]); f.appendChild(field('Group (picks which reference values are shown)', gr, 'j-group'));
-      var PUR = [['team', 'I am on a team', 'Coaches and athletic trainers can see your test results and injury history. ' + policyText()], ['solo', 'I train on my own', 'Nobody on a coaching or medical staff sees your record. If you join a team or program later, you will be asked first. This page cannot technically stop someone with edit access to its stored data from reading it.'], ['rehab', 'I am recovering under a physical therapist or athletic trainer (a rehab program)', 'Your physical therapist and the athletic trainers in the program can see your test results, injury history, complaints and messages. Coaches cannot.']];
+      var PUR = [['team', 'I am on a team', 'Coaches and athletic trainers can see your test results and injury history. ' + policyText()], ['solo', 'I train on my own', 'Nobody on a coaching or medical staff sees your record. If you join a team later, you will be asked first. This page cannot technically stop someone with edit access to its stored data from reading it.']];
       var pf0 = el('div'); pf0.style.cssText = 'display:grid;gap:8px'; pf0.appendChild(el('b', null, 'What are you here for?')); var pr0 = [];
       PUR.forEach(function (o) { var l = el('label', 'check'), r = el('input'); r.type = 'radio'; r.name = 'j-purpose'; r.value = o[0]; pr0.push(r); l.appendChild(r); l.appendChild(document.createTextNode(o[1])); pf0.appendChild(l); });
       f.appendChild(pf0);
@@ -6495,7 +6560,7 @@ window.Complaint = (function () {
   }
 
   /* ---- staff screen (coach and AT) ---- */
-  var ROLES = { at: 'Athletic trainer', coach: 'Coach', pt: 'Physical therapist' };
+  var ROLES = { at: 'Athletic trainer', coach: 'Coach' }; /* physical therapist role set aside for now */
   function setRole(k) {
     S.role = k; if (S.raw) S.athletes = visFilter(S.raw); try { localStorage.setItem('ct.role', k); } catch (e) {}
     if (S.mode === 'db') S.pending = S.pending.then(function () { return S.db.doc('staff/' + S.uid).set({ role: k, ts: Date.now(), tours: S.staffTours || {}, home: S.staffHome || null, consent: S.staffConsent || null }); }).catch(pushErr);
@@ -6503,7 +6568,7 @@ window.Complaint = (function () {
   }
   function rolePanel() {
     var p = el('section', 'panel'); p.appendChild(el('h2', null, 'Which account is this?'));
-    p.appendChild(el('p', 'fine', 'Coaches and athletic trainers see team athletes. Athletic trainers and physical therapists also see the rehab program. Physical therapists see only rehab. Solo athletes are not shown to anyone.'));
+    p.appendChild(el('p', 'fine', 'Coaches and athletic trainers see the athletes on their team. Athletes training on their own are not shown to anyone.'));
     var need = !S.staffConsent || S.staffConsent.v !== CONSENT_V, sc = need ? staffConsentPanel() : null;
     if (sc) p.appendChild(sc.node);
     var row = el('div', 'seg'); row.style.marginTop = '12px';
@@ -6876,14 +6941,14 @@ window.Complaint = (function () {
   }
   /* plain-language summary of what the page stores and who sees it. The full privacy policy is linked here once it exists. */
   function privacyPanel(doc) {
-    var mode = doc ? (profileOf(doc).mode || 'team') : 'team', p = el('section', 'panel');
+    var mode = (window.STWeb && window.STWeb.team && window.STWeb.team.solo) ? 'solo' : doc ? (profileOf(doc).mode || 'team') : 'team', p = el('section', 'panel');
     p.appendChild(el('h2', null, 'Privacy and your data'));
     var L = [
       ['What is stored', 'The name or nickname you enter, your age group, test results, injury history, symptoms you report, goals, sessions and the profile answers you choose to give.'],
-      ['Who sees it', mode === 'solo' ? 'Only you, through this page. This page cannot technically stop someone with edit access to its stored data from reading it.' : 'You, and the coaches and athletic trainers on your team, as set in your sharing choices. Private conversations are visible to athletic trainers only. This page cannot technically stop someone with edit access to its stored data from reading it.'],
+      ['Who sees it', mode === 'solo' ? (window.STWeb && window.STWeb.team && window.STWeb.team.solo ? 'Only you. Training on your own is fully private: no coach, staff member or SafeTrain admin can open your record, and it is not in SafeTrain\'s backups, so download your own copy under Your data now and then.' : 'Only you, through this page. This page cannot technically stop someone with edit access to its stored data from reading it.') : 'You, and the coaches and athletic trainers on your team, as set in your sharing choices. Private conversations are visible to athletic trainers only.' + (window.STWeb && window.STWeb.adminSeesTeams ? ' During the beta, SafeTrain\'s admin can also open your team to fix problems; this ends at full launch.' : '') + ' This page cannot technically stop someone with edit access to its stored data from reading it.'],
       ['What it is not used for', 'Your data is not sold and is not shared for advertising.'],
       ['Your choices', (mode === 'solo' ? 'You can copy all your data below and delete your record at any time under Your data.' : 'You can copy all your data below, change what you share, and delete your record at any time under Your data.')],
-      ['Full privacy policy', 'A full privacy policy will be linked here before public launch.']
+      ['Full privacy policy', window.STWeb ? 'Read it at ' + location.origin + location.pathname.replace(/[^/]*$/, '') + 'privacy.html' : 'A full privacy policy will be linked here before public launch.']
     ];
     L.forEach(function (r) { var d = el('p', 'fine'); d.appendChild(el('b', null, r[0] + '. ')); d.appendChild(document.createTextNode(r[1])); p.appendChild(d); });
     if (doc) {
@@ -7199,7 +7264,7 @@ window.Complaint = (function () {
       clin ? { t: 'One athlete', tab: 'home', page: 'home', b: 'Open an athlete for results, complaints, sessions and their plan. Notes stay in Needs attention until you mark them reviewed. Use Guided questions during an evaluation; the result supports your judgment and the athlete does not see it.' }
         : { t: 'One athlete', tab: 'home', page: 'home', b: 'Open an athlete for results, sessions and their plan. You see complaint details only when that athlete\'s conversation is not private. Use Ask AT to review to pass one to an athletic trainer. Athletes can log their weight privately; you see it only if you tap Ask this athlete for their weight and they approve.' },
       { t: 'Under 18 athletes', tab: 'home', page: 'home', b: 'Athletes under 18 need a parent or guardian to agree by email. The athlete sends the email, and the parent replies with YES and the code. When you see that reply, open the athlete and tap Confirm. Until then they are held out of the app.' },
-      { t: 'Join codes', tab: 'settings', page: 'settings', b: 'Athletes join with a code. Give the team code to your athletes and the program code to people in rehab. A new code only affects people who join after it. Anyone already in stays in.' },
+      { t: 'Join codes', tab: 'settings', page: 'settings', b: 'Athletes join with a code. Give the team code to your athletes. A new code only affects people who join after it. Anyone already in stays in.' },
       { t: 'Team plan and calendar', tab: 'home', page: 'home', b: 'Set where, when and how often the team trains, and the season stage. Tap a day to add practices, games and lifts. Athletes see today\'s session in their Diary, log what they did, and you see who has logged each one.' },
       { t: 'Tests and requests', tab: 'home', page: 'home', b: 'Choose the tests athletes can log. A different test needs approval from a coach or athletic trainer, and approving adds it to that athlete only. Away requests arrive here too: write a workout in plain words and send it.' },
       { t: 'Messages', tab: 'messages', page: 'messages', b: clin ? 'Read and answer messages. You can approve or decline privacy requests, make any conversation private, and choose whether new conversations start private.' : 'Read and answer messages in conversations visible to coaches. Private conversations are for athletic trainers only.' },
