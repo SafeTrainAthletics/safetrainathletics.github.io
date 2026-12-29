@@ -231,13 +231,17 @@
       resolveConn({ db: db, uid: U.uid, canEdit: true, isOwner: owner, canWrite: true });
     });
   }
-  function joinWithCode(code) {
+  function joinWithCode(code, staffReq) {
     if (jcNorm(code).length !== 10) return Promise.reject({ msg: 'Team codes have 10 letters and numbers, like ABCDE-23456.' });
     return jcHash(code).then(function (hs) {
       return fs.doc('teamcodes/' + hs).get().then(function (s) {
         if (!s.exists || !s.data().tid) throw { msg: 'That code doesn\'t match a team. Check it with your coach or athletic trainer.' };
         var tid = s.data().tid;
         return fs.doc('teams/' + tid + '/members/' + U.uid).set({ role: 'athlete', via: hs, ts: Date.now(), email: U.email || '' }).then(function () {
+          if (!staffReq) return null;
+          try { localStorage.setItem('ct.role', staffReq.role); } catch (e) {}
+          return fs.doc('teams/' + tid + '/staffreq/' + U.uid).set(enc({ name: staffReq.name, role: staffReq.role, ts: Date.now() }));
+        }).then(function () {
           return teamDoc(tid).catch(function () { return null; }).then(function (t) { return enterTeam(tid, t && t.name); });
         });
       });
@@ -277,7 +281,7 @@
     });
     /* create */
     var more = h('details', 'stw-more'); more.id = 'stw-create';
-    more.appendChild(h('summary', null, 'Coach or athletic trainer? Start a team'));
+    more.appendChild(h('summary', null, 'Coach or athletic trainer? Start a team or join one as staff'));
     var cf = h('form'); cf.noValidate = true;
     var tn = input('text', 'stw-team-name', 'Team name, e.g. Varsity football', 'off'); tn.maxLength = 40;
     var rs = h('div', 'stw-seg'), role = 'coach';
@@ -293,7 +297,27 @@
       cb.disabled = true; cb.textContent = 'Creating…';
       createTeam(nm.slice(0, 40), role).catch(function (x) { cb.disabled = false; cb.textContent = 'Create team'; ce.textContent = niceErr(x); });
     });
-    more.appendChild(cf); c.appendChild(more);
+    more.appendChild(cf);
+    /* join an existing team as a coach or athletic trainer */
+    more.appendChild(h('h3', 'stw-h3', 'Or join a team that already has staff'));
+    more.appendChild(h('p', 'stw-fine', 'Teams can have more than one coach and athletic trainer. Enter the team code from the team\'s owner. They get your request and approve you as staff.'));
+    var sf = h('form'); sf.noValidate = true;
+    var scode = input('text', 'stw-staff-code', 'Team code (XXXXX-XXXXX)', 'off'); scode.maxLength = 14; scode.autocapitalize = 'characters';
+    var sname = input('text', 'stw-staff-name', 'Your name, e.g. Coach Smith', 'name'); sname.maxLength = 60;
+    var ss = h('div', 'stw-seg'), srole = 'coach';
+    [['coach', 'Coach'], ['at', 'Athletic trainer']].forEach(function (r) {
+      var b = btn(r[1], 'stw-chip' + (r[0] === srole ? ' on' : ''), 'stw-srole-' + r[0], function () { srole = r[0]; Array.prototype.forEach.call(ss.children, function (x) { x.classList.toggle('on', x === b); x.setAttribute('aria-pressed', x === b ? 'true' : 'false'); }); });
+      b.setAttribute('aria-pressed', r[0] === srole ? 'true' : 'false'); ss.appendChild(b);
+    });
+    var se = errLine('stw-staff-err'), sb = h('button', 'stw-go', 'Join as staff'); sb.type = 'submit'; sb.id = 'stw-staff-go';
+    sf.appendChild(scode); sf.appendChild(sname); sf.appendChild(ss); sf.appendChild(se); sf.appendChild(sb);
+    sf.addEventListener('submit', function (ev) {
+      ev.preventDefault(); se.textContent = '';
+      var nm = sname.value.trim(); if (nm.length < 2) { se.textContent = 'Enter your name so the owner knows who you are.'; return; }
+      sb.disabled = true; sb.textContent = 'Checking…';
+      joinWithCode(scode.value, { name: (nm + ' (' + (srole === 'at' ? 'Athletic trainer' : 'Coach') + ')').slice(0, 60), role: srole }).catch(function (x) { sb.disabled = false; sb.textContent = 'Join as staff'; se.textContent = (x && x.msg) || niceErr(x); });
+    });
+    more.appendChild(sf); c.appendChild(more);
     /* solo */
     c.appendChild(btn('Train on my own (no team)', 'stw-link', 'stw-solo', function () { joinSolo().catch(function (x) { je.textContent = niceErr(x); }); }));
     /* admin */
@@ -6724,8 +6748,8 @@ window.Complaint = (function () {
   }
   function staffRequestPanel() {
     var p = el('section', 'panel'); p.appendChild(el('h2', null, 'Coach or athletic trainer?'));
-    if (S.myReq) { p.appendChild(el('p', 'note', 'Request sent as ' + S.myReq.name + '. The page owner must approve it. Reload this page after they do.')); return p; }
-    p.appendChild(el('p', 'fine', window.STWeb ? 'Coaches and athletic trainers: ask for staff access here. Until SafeTrain approves it, you see the athlete screen. Enter your name and role.' : 'You have edit access, so you see the athlete screen unless the owner approves you as staff. Enter your name and role.'));
+    if (S.myReq) { p.appendChild(el('p', 'note', 'Request sent as ' + S.myReq.name + '. ' + (window.STWeb ? 'The team owner approves it under Settings, Staff access.' : 'The page owner must approve it.') + ' Reload this page after they do.')); return p; }
+    p.appendChild(el('p', 'fine', window.STWeb ? 'Coaches and athletic trainers: ask this team\'s owner for staff access here. Until they approve it, you see the athlete screen. Enter your name and role.' : 'You have edit access, so you see the athlete screen unless the owner approves you as staff. Enter your name and role.'));
     var f = el('form'); f.noValidate = true; f.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px';
     var n = inp('sr-name', 'text', 'Your name and role'); n.maxLength = 60; n.setAttribute('aria-label', 'Your name and role');
     var b = el('button', 'small', 'Ask for staff access'); b.type = 'submit'; var er = el('p', 'err');
@@ -7278,10 +7302,10 @@ window.Complaint = (function () {
     return 'athlete-' + (profileOf(d).mode || 'team');
   }
   function tourSteps(key) {
-    var solo = key === 'athlete-solo', rehab = key === 'athlete-rehab';
+    var solo = key === 'athlete-solo', rehab = key === 'athlete-rehab', web = !!window.STWeb;
     if (key.indexOf('athlete') === 0) {
       var L = [
-        { t: 'Welcome', page: 'home', b: 'This app compares each result with your own earlier results, so you can spot change early. It does not diagnose. This tour covers every part. You can reopen it any time from the menu under How to use.' },
+        { t: 'Welcome', page: 'home', b: (solo ? 'You are training on your own. Your record is private: no coach, staff member or SafeTrain admin can open it. ' : 'You are on a team. Your coach and athletic trainer see your training so they can plan and keep you safe. ') + 'This app compares each result with your own earlier results, so you can spot change early. It does not diagnose. This tour covers every part. You can reopen it any time from the menu under How to use.' },
         { t: 'Home', tab: 'home', page: 'home', b: 'Your week strip, plan, goals and results live here. Tap Edit this screen at the bottom to put anything from the menu on Home, such as sleep, the muscle map or the tests guide, and to reorder or remove cards. Everything also stays in the menu (three bars, top right).' },
         { t: 'Diary', tab: 'log', page: 'log', b: solo ? 'Log a training session, add a test result, or keep a note about something that hurts. Tap a day on the calendar to see or change it. Tap Graph on any row to see that lift over time.' : 'Log a session, add a test, or write a note about something that hurts. ' + (rehab ? 'Your care team reads the note.' : 'Your athletic trainer reads the note.') + ' Tap a day on the calendar to see or change it. Tap any past workout under Recent sessions to see its sets. Tap Graph on any row to see that lift over time.' },
         { t: 'Something hurts', tab: 'log', page: 'log', b: solo ? 'Use Something hurts in the Diary to keep a private note of what is bothering you, with an optional 0 to 10 pain score. The app does not assess it. Do not type other people\'s names or private details.' : 'Use Something hurts in the Diary to send a short note, with an optional 0 to 10 pain score. ' + (rehab ? 'Your care team' : 'Your athletic trainer') + ' reads it and follows up. The app does not assess it. Coaches see only that a note was logged and how urgent it is, unless an athletic trainer shares your conversation with them. Do not type other people\'s names or private details.' },
@@ -7292,16 +7316,20 @@ window.Complaint = (function () {
         { t: 'Max out', tab: 'home', page: 'home', b: 'Logging a max is optional. Pick a date and lifts to put a max out day on your calendar. Nothing is added to your plan on its own.' }
       ];
       if (!solo) {
-        L.push({ t: 'Team or program', tab: 'settings', page: 'settings', b: 'Enter the code from your coach or athletic trainer under Team or program. Away for a few days? Use the away request to ask for a workout to do on your own.' });
+        L.push({ t: 'Your team', tab: 'settings', page: 'settings', b: (web ? 'You joined with the code from your coach or athletic trainer. To join another team, tap Switch team at the bottom of the page and enter its code. Each team keeps its own record. ' : 'Enter the code from your coach or athletic trainer under Team or program. ') + 'Away for a few days? Use the away request under Team or program to ask for a workout to do on your own.' });
+        L.push({ t: 'Under 18', tab: 'settings', page: 'settings', b: 'If you are under 18, a parent or guardian has to agree before you can use the team features. You send them an email from the app, they reply YES with the code, and your coach or athletic trainer confirms it.' });
         L.push({ t: 'Messages', tab: 'messages', page: 'messages', b: rehab ? 'Write to your physical therapist and the athletic trainers in your program, and read replies. Coaches cannot see these messages.' : 'Write to your athletic trainer and read replies, for example to follow up on something that hurts. Messages go to athletic trainers only. Only an athletic trainer can share a conversation with coaches, and you can ask to share it or hide it again. The top of the conversation always shows who can read it. Not for emergencies.' });
       }
       L.push({ t: 'Friends and leaderboards', tab: 'home', page: 'home', b: rehab ? 'Comparing with others is not offered in a rehab program. Your recovery is measured against your own baseline.' : 'Adults 18 and over can share a weekly card with friends using a private code, and compare lifts on the PR leaderboard. Both are optional and use a nickname. You can stop any time.' });
       L.push({ t: 'Hydration and sleep', tab: 'log', page: 'log', b: 'Rough estimates are fine. Tap as you drink, or enter a total at night. It is context, not a score. If you feel dizzy, confused or very weak, stop and tell someone.' });
       L.push({ t: 'Settings and privacy', tab: 'settings', page: 'settings', b: 'Answer About me, add your history, and choose what you share. Each question says who can see it. ' + (solo ? 'Log your weight under Weight any time. Only you see it unless you tick a box to share it. ' : 'Log your weight under Weight any time. Only you see it. A coach sees it only if they ask and you approve. ') + 'You can copy or delete your data, review the terms and privacy summary, and reopen this tutorial under How to use.' });
+      if (web) L.push({ t: 'Your account and saving', page: 'settings', b: 'Everything saves to your account as you go, so you can sign in on any phone or computer and pick up where you left off. If you lose signal, keep logging: a banner shows you are offline and it saves once you are back online. Under Settings, Your data you can download a copy any time. ' + (solo ? 'To join a team later, tap Switch team and enter its code. Your private record stays private.' : 'Want to train privately as well? Tap Switch team, then Train on my own. That record is separate and only you can see it.') });
       return L;
     }
     var clin = key === 'staff-at' || key === 'staff-pt', L2 = [
-      { t: 'Welcome', page: 'home', b: 'This is the staff screen. It shows each athlete against their own baseline and does not diagnose. Use Try the athlete screen at the top to see what athletes see. You can reopen this tour under How to use.' },
+      { t: 'Welcome', page: 'home', b: 'This is the staff screen for ' + (clin ? 'athletic trainers' : 'coaches') + '. It shows each athlete against their own baseline and does not diagnose. Use Try the athlete screen at the top to see what athletes see. You can reopen this tour under How to use.' },
+      { t: 'Getting your team going', tab: 'settings', page: 'settings', b: 'Step 1: under Settings, Join codes, copy the team code. Step 2: send it to your athletes with the link to this page. They create an account, enter the code, and appear in your Athletes table. Step 3: set up your team plan and the tests you want logged. ' + (web ? 'You set up the team yourself. No one at SafeTrain needs to approve it.' : '') },
+      { t: 'Adding other staff', tab: 'settings', page: 'settings', b: 'Another coach or athletic trainer signs up, taps Coach or athletic trainer? on the team screen, and uses Join a team that already has staff with your team code. (If they already joined as an athlete, they can tap Request staff access in Settings.) As the team owner you approve or decline it under Settings, Staff access. Until you approve, they see only the athlete screen.' },
       { t: 'Athletes', tab: 'home', page: 'home', b: 'The Athletes table lists everyone you can see: trials this week, goals met, last activity, flags and new messages. Tap View to open an athlete. Edit my Home screen in the menu changes what shows here.' },
       clin ? { t: 'One athlete', tab: 'home', page: 'home', b: 'Open an athlete for results, complaints, sessions and their plan. Notes stay in Needs attention until you mark them reviewed. Use Guided questions during an evaluation; the result supports your judgment and the athlete does not see it.' }
         : { t: 'One athlete', tab: 'home', page: 'home', b: 'Open an athlete for results, sessions and their plan. You see complaint details only when that athlete\'s conversation is not private. Use Ask AT to review to pass one to an athletic trainer. Athletes can log their weight privately; you see it only if you tap Ask this athlete for their weight and they approve.' },
@@ -7312,6 +7340,7 @@ window.Complaint = (function () {
       { t: 'Messages', tab: 'messages', page: 'messages', b: clin ? 'Read and answer messages. You can approve or decline privacy requests, make any conversation private, and choose whether new conversations start private.' : 'Read and answer messages in conversations visible to coaches. Private conversations are for athletic trainers only.' },
       { t: 'Settings', tab: 'settings', page: 'settings', b: 'Read the about page, privacy summary and terms. Your staff agreement is stored with your account. You can reopen this tour under How to use.' }
     ];
+    if (web) L2.push({ t: 'Your own training', page: 'home', b: 'Want to log your own lifts? Tap My own training (private) at the bottom of the page. It opens a separate personal record that only you can see, not your athletes or other staff. Tap Back to your team to return. Running more than one team? Switch team moves between them, and each team stays separate.' });
     return L2;
   }
   function howPanel(doc, uid) {
